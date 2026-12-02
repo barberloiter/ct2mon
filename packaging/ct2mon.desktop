@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ct2mon
+GenericName=Resource Monitor
+Comment=Monitor Linux hardware and translation token throughput
+Exec=ct2mon-launch
+Icon=ct2mon
+Terminal=false
+Categories=System;Monitor;
+Keywords=monitor;system;cpu;gpu;memory;disk;network;token;
+StartupNotify=false
+X-KDE-GlobalAccel-CommandShortcut=true
+X-KDE-Shortcuts=Ctrl+Shift+Esc

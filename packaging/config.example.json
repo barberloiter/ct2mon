@@ -1,0 +1,22 @@
+{
+  "backends": [
+    {
+      "name": "local",
+      "url": "http://127.0.0.1:8085",
+      "api_key": ""
+    }
+  ],
+  "active": 0,
+  "poll_ms": 1000,
+  "dashboard": {
+    "panels": [
+      "memory",
+      "network",
+      "disk",
+      "cpu",
+      "gpu",
+      "top"
+    ],
+    "max_columns": 3
+  }
+}

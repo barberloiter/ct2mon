@@ -1,0 +1,913 @@
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, Tabs, Wrap,
+};
+use ratatui::Frame;
+
+use crate::app::{App, Field, InputState, SortKey, Tab};
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let chunks = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Min(10),
+        Constraint::Length(3),
+    ])
+    .split(frame.area());
+
+    draw_header(frame, app, chunks[0]);
+    draw_tabs(frame, app, chunks[1]);
+    match app.tab {
+        Tab::Dashboard => draw_dashboard(frame, app, chunks[2]),
+        Tab::Requests => draw_requests(frame, app, chunks[2]),
+        Tab::System => draw_process(frame, app, chunks[2]),
+        Tab::Settings => draw_settings(frame, app, chunks[2]),
+    }
+    draw_footer(frame, app, chunks[3]);
+
+    if let Some(input) = &app.input {
+        draw_input(frame, input);
+    }
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let backend = app
+        .config
+        .backends
+        .get(app.config.active)
+        .cloned()
+        .unwrap_or_default_backend();
+    let state = if app.monitoring {
+        Span::styled("● Monitoring", Style::default().fg(Color::Green))
+    } else {
+        Span::styled("○ Paused", Style::default().fg(Color::Yellow))
+    };
+    let mut line = vec![
+        Span::styled(
+            format!(" {} ", backend.name),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(backend.url.clone(), Style::default().fg(Color::Cyan)),
+        Span::raw("  "),
+        state,
+    ];
+    if let Some(err) = &app.error {
+        line.push(Span::raw("  "));
+        line.push(Span::styled(
+            format!("Connection failed: {err}"),
+            Style::default().fg(Color::Red),
+        ));
+    } else if let Some((msg, _)) = &app.status {
+        line.push(Span::raw("  "));
+        line.push(Span::styled(msg.clone(), Style::default().fg(Color::Yellow)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(line)).block(Block::bordered().title(" ct2mon ")),
+        area,
+    );
+}
+
+fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let index = match app.tab {
+        Tab::Dashboard => 0,
+        Tab::Requests => 1,
+        Tab::System => 2,
+        Tab::Settings => 3,
+    };
+    let tabs = Tabs::new(vec![" Dashboard ", " Requests ", " Processes ", " Settings "])
+        .select(index)
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_widget(tabs, area);
+}
+
+fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Length(4),
+        Constraint::Length(6),
+        Constraint::Min(10),
+    ])
+    .split(area);
+
+    draw_gauges(frame, app, rows[0]);
+
+    let cards = Layout::horizontal([
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+    ])
+    .split(rows[1]);
+
+    let p50 = app.snapshot.as_ref().map(|s| s.latency_p50_ms).unwrap_or(0.0);
+    let p95 = app.snapshot.as_ref().map(|s| s.latency_p95_ms).unwrap_or(0.0);
+    let errors = app.snapshot.as_ref().map(|s| s.errors).unwrap_or(0);
+    let requests = app.snapshot.as_ref().map(|s| s.requests).unwrap_or(0);
+    let in_flight = app.snapshot.as_ref().map(|s| s.in_flight).unwrap_or(0);
+    let err_rate = if requests > 0 {
+        errors as f64 / requests as f64 * 100.0
+    } else {
+        0.0
+    };
+
+    draw_card(frame, cards[0], "Input rate", &format!("{:.1}", app.in_tps), "tok/s (5s avg)", Color::Cyan);
+    draw_card(frame, cards[1], "Output rate", &format!("{:.1}", app.out_tps), "tok/s (5s avg)", Color::Green);
+    draw_card(frame, cards[2], "Concurrency", &format!("{in_flight}"), "in-flight", Color::Magenta);
+    draw_card(
+        frame,
+        cards[3],
+        "Latency / Errors",
+        &format!("{p50:.0}/{p95:.0}"),
+        &format!("ms · err {errors} ({err_rate:.1}%)"),
+        Color::Yellow,
+    );
+
+    let charts = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+        .split(rows[2]);
+    let take = app.samples.len().min(60);
+    let mut input_data: Vec<u64> = app
+        .samples
+        .iter()
+        .rev()
+        .take(take)
+        .rev()
+        .map(|s| (s.in_tps * 10.0) as u64)
+        .collect();
+    if input_data.is_empty() {
+        input_data.push(0);
+    }
+    let mut output_data: Vec<u64> = app
+        .samples
+        .iter()
+        .rev()
+        .take(take)
+        .rev()
+        .map(|s| (s.out_tps * 10.0) as u64)
+        .collect();
+    if output_data.is_empty() {
+        output_data.push(0);
+    }
+
+    frame.render_widget(
+        Sparkline::default()
+            .block(Block::bordered().title(" Input tok/s (last 60s) "))
+            .data(&input_data)
+            .style(Style::default().fg(Color::Cyan)),
+        charts[0],
+    );
+    frame.render_widget(
+        Sparkline::default()
+            .block(Block::bordered().title(" Output tok/s (last 60s) "))
+            .data(&output_data)
+            .style(Style::default().fg(Color::Green)),
+        charts[1],
+    );
+
+    draw_system(frame, app, rows[3]);
+}
+
+fn draw_gauges(frame: &mut Frame, app: &App, area: Rect) {
+    let cols = Layout::horizontal([
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+        Constraint::Ratio(1, 4),
+    ])
+    .split(area);
+    let sys = &app.system;
+
+    let mem_ratio = if sys.mem_total_mb > 0 {
+        (sys.mem_used_mb as f64 / sys.mem_total_mb as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let swap_ratio = if sys.swap_total_mb > 0 {
+        (sys.swap_used_mb as f64 / sys.swap_total_mb as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let disk_ratio = if sys.sys_total_mb > 0 {
+        (sys.sys_used_mb as f64 / sys.sys_total_mb as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cpu_ratio = (sys.cpu_pct / 100.0).clamp(0.0, 1.0);
+
+    let mem_label = format!(
+        "{:.1} / {:.1} GiB  {:.0}%",
+        sys.mem_used_mb as f64 / 1024.0,
+        sys.mem_total_mb as f64 / 1024.0,
+        mem_ratio * 100.0
+    );
+    let swap_label = format!(
+        "{:.1} / {:.1} GiB  {:.0}%",
+        sys.swap_used_mb as f64 / 1024.0,
+        sys.swap_total_mb as f64 / 1024.0,
+        swap_ratio * 100.0
+    );
+    let disk_label = format!(
+        "{:.1} / {:.1} GiB  {:.0}%",
+        sys.sys_used_mb as f64 / 1024.0,
+        sys.sys_total_mb as f64 / 1024.0,
+        disk_ratio * 100.0
+    );
+    let cpu_label = format!(
+        "{:.1}%   load {:.2}/{:.2}",
+        sys.cpu_pct, sys.load1, sys.load5
+    );
+
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(" Memory "))
+            .gauge_style(Style::default().fg(Color::Cyan))
+            .ratio(mem_ratio)
+            .label(mem_label),
+        cols[0],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(" Swap "))
+            .gauge_style(Style::default().fg(Color::Yellow))
+            .ratio(swap_ratio)
+            .label(swap_label),
+        cols[1],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(" Disk (system) "))
+            .gauge_style(Style::default().fg(Color::Blue))
+            .ratio(disk_ratio)
+            .label(disk_label),
+        cols[2],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(" CPU "))
+            .gauge_style(Style::default().fg(Color::Green))
+            .ratio(cpu_ratio)
+            .label(cpu_label),
+        cols[3],
+    );
+}
+
+fn draw_card(frame: &mut Frame, area: Rect, title: &str, value: &str, unit: &str, color: Color) {
+    let text = Text::from(vec![
+        Line::from(Span::styled(
+            value.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(unit.to_string(), Style::default().fg(Color::DarkGray))),
+    ]);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(Block::bordered().title(format!(" {title} ")))
+            .alignment(ratatui::layout::Alignment::Center),
+        area,
+    );
+}
+
+fn draw_requests(frame: &mut Frame, app: &App, area: Rect) {
+    let header = Row::new(vec!["Time", "Endpoint", "Route", "In", "Out", "Latency", "Status"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let mut rows: Vec<Row> = Vec::new();
+    if let Some(snapshot) = &app.snapshot {
+        for item in snapshot.recent.iter().take(40) {
+            let status_style = if item.status >= 400 {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            rows.push(Row::new(vec![
+                Cell::from(fmt_clock(item.ts)),
+                Cell::from(item.endpoint.clone()),
+                Cell::from(item.route.clone()),
+                Cell::from(item.input_tokens.to_string()),
+                Cell::from(item.output_tokens.to_string()),
+                Cell::from(format!("{:.0}", item.duration_ms)),
+                Cell::from(Span::styled(item.status.to_string(), status_style)),
+            ]));
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Row::new(vec![
+            Cell::from("-"),
+            Cell::from("No requests"),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+        ]));
+    }
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(24),
+        Constraint::Length(10),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(8),
+        Constraint::Length(6),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .block(Block::bordered().title(" Recent requests (last 100 kept by server) "));
+    frame.render_widget(table, area);
+}
+
+fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
+    let gpu_height = (app.system.gpus.len().max(1) as u16 + 2).min(5);
+    let parts = Layout::vertical([Constraint::Length(gpu_height), Constraint::Min(8)]).split(area);
+
+    let mut gpu_lines = Vec::new();
+    for gpu in &app.system.gpus {
+        let busy = gpu
+            .busy_pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "-".into());
+        let vram = match (gpu.vram_used_mb, gpu.vram_total_mb) {
+            (Some(used), Some(total)) => format!("{used}/{total} MB"),
+            _ => "-".into(),
+        };
+        let temp = gpu
+            .temp_c
+            .map(|v| format!("{v:.0}°C"))
+            .unwrap_or_else(|| "-".into());
+        let power = gpu
+            .power_w
+            .map(|v| format!("{v:.0}W"))
+            .unwrap_or_else(|| "-".into());
+        gpu_lines.push(Line::from(format!(
+            "GPU{}  {busy}  VRAM {vram}  {temp}  {power}",
+            gpu.index
+        )));
+    }
+    if gpu_lines.is_empty() {
+        gpu_lines.push(Line::from("No GPU detected"));
+    }
+    frame.render_widget(
+        Paragraph::new(Text::from(gpu_lines)).block(Block::bordered().title(" GPU ")),
+        parts[0],
+    );
+
+    let filtered = app.filtered_sorted();
+    let visible = parts[1].height.saturating_sub(3) as usize;
+    let offset = if visible > 0 && app.proc_selected >= visible {
+        app.proc_selected + 1 - visible
+    } else {
+        0
+    };
+
+    let headers = [
+        "PID", "USER", "CPU%", "MEM%", "RSS", "GPU0", "GPU1", "GPU2", "NET", "READ", "WRITE",
+        "COMMAND",
+    ];
+    let sort_col = match app.sort_key {
+        SortKey::Pid => 0,
+        SortKey::User => 1,
+        SortKey::Cpu => 2,
+        SortKey::Mem => 3,
+        SortKey::Rss => 4,
+        SortKey::Gpu0 => 5,
+        SortKey::Gpu1 => 6,
+        SortKey::Gpu2 => 7,
+        SortKey::Net => 8,
+        SortKey::Read => 9,
+        SortKey::Write => 10,
+        SortKey::Name => 11,
+    };
+    let arrow = if app.sort_desc { "▼" } else { "▲" };
+    let header_cells = headers
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let text = if index == sort_col {
+                format!("{title}{arrow}")
+            } else {
+                title.to_string()
+            };
+            let style = if index == sort_col {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
+            };
+            Cell::from(Span::styled(text, style))
+        })
+        .collect::<Vec<_>>();
+    let header = Row::new(header_cells);
+
+    let mut rows: Vec<Row> = Vec::new();
+    for (index, proc_info) in filtered.iter().skip(offset).take(visible).enumerate() {
+        let selected = offset + index == app.proc_selected;
+        let gpu_text = |value: Option<f64>| {
+            value
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "-".into())
+        };
+        let cmd = if proc_info.cmd.chars().count() > 48 {
+            proc_info.cmd.chars().take(48).collect::<String>()
+        } else {
+            proc_info.cmd.clone()
+        };
+        let mut row = Row::new(vec![
+            Cell::from(proc_info.pid.to_string()),
+            Cell::from(proc_info.user.clone()),
+            Cell::from(format!("{:.1}", proc_info.cpu_pct)),
+            Cell::from(format!("{:.1}", proc_info.mem_pct)),
+            Cell::from(format!("{}M", proc_info.rss_mb)),
+            Cell::from(gpu_text(proc_info.gpu_pct[0])),
+            Cell::from(gpu_text(proc_info.gpu_pct[1])),
+            Cell::from(gpu_text(proc_info.gpu_pct[2])),
+            Cell::from(fmt_rate(proc_info.net_bps)),
+            Cell::from(fmt_rate(proc_info.read_bps)),
+            Cell::from(fmt_rate(proc_info.write_bps)),
+            Cell::from(cmd),
+        ]);
+        if selected {
+            row = row.style(Style::default().bg(Color::DarkGray));
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        rows.push(Row::new(vec![
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("-"),
+            Cell::from("No matching processes"),
+        ]));
+    }
+
+    let widths = [
+        Constraint::Length(7),
+        Constraint::Length(10),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(7),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Min(16),
+    ];
+    let title = if app.filter.is_empty() {
+        format!(
+            " Processes · sort by {} {} · s sort  r reverse  / filter ",
+            app.sort_key.label(),
+            arrow
+        )
+    } else {
+        format!(
+            " Processes · filter \"{}\" · sort by {} {} ",
+            app.filter,
+            app.sort_key.label(),
+            arrow
+        )
+    };
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .block(Block::bordered().title(title));
+    frame.render_widget(table, parts[1]);
+}
+
+#[derive(Clone, Copy)]
+enum PanelKind {
+    Memory,
+    Network,
+    Disk,
+    Cpu,
+    Gpu,
+    Top,
+}
+
+impl PanelKind {
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "memory" => Some(Self::Memory),
+            "network" => Some(Self::Network),
+            "disk" => Some(Self::Disk),
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "top" => Some(Self::Top),
+            _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Memory => "Memory",
+            Self::Network => "Network",
+            Self::Disk => "Disk",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Top => "Top processes",
+        }
+    }
+}
+
+fn draw_system(frame: &mut Frame, app: &App, area: Rect) {
+    let panels: Vec<PanelKind> = app
+        .config
+        .dashboard
+        .panels
+        .iter()
+        .filter_map(|id| PanelKind::from_id(id))
+        .collect();
+    if panels.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No dashboard panels configured.\nEdit ~/.config/ct2mon/config.json")
+                .block(Block::bordered().title(" Dashboard ")),
+            area,
+        );
+        return;
+    }
+
+    let max_columns = app.config.dashboard.max_columns.clamp(1, 6);
+    let columns = panels.len().min(max_columns).max(1);
+    let row_count = panels.len().div_ceil(columns);
+    let row_constraints: Vec<Constraint> = (0..row_count)
+        .map(|_| Constraint::Ratio(1, row_count as u32))
+        .collect();
+    let rows = Layout::vertical(row_constraints).split(area);
+    let mut index = 0;
+    for (row_index, row_area) in rows.iter().enumerate() {
+        let remaining = panels.len() - index;
+        let remaining_rows = row_count - row_index;
+        let count = remaining.div_ceil(remaining_rows);
+        let widths: Vec<Constraint> = (0..count)
+            .map(|_| Constraint::Ratio(1, count as u32))
+            .collect();
+        let cells = Layout::horizontal(widths).split(*row_area);
+        for (cell_index, kind) in panels[index..index + count].iter().enumerate() {
+            draw_panel(frame, app, *kind, cells[cell_index]);
+        }
+        index += count;
+    }
+}
+
+fn draw_panel(frame: &mut Frame, app: &App, kind: PanelKind, area: Rect) {
+    let lines = match kind {
+        PanelKind::Memory => panel_memory(app),
+        PanelKind::Network => panel_network(app),
+        PanelKind::Disk => panel_disk(app),
+        PanelKind::Cpu => panel_cpu(app),
+        PanelKind::Gpu => panel_gpu(app),
+        PanelKind::Top => panel_top(app),
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(Block::bordered().title(format!(" {} ", kind.title()))),
+        area,
+    );
+}
+
+fn panel_memory(app: &App) -> Vec<Line<'static>> {
+    let sys = &app.system;
+    let ram_pct = if sys.mem_total_mb > 0 {
+        sys.mem_used_mb as f64 / sys.mem_total_mb as f64 * 100.0
+    } else {
+        0.0
+    };
+    let swap_pct = if sys.swap_total_mb > 0 {
+        sys.swap_used_mb as f64 / sys.swap_total_mb as f64 * 100.0
+    } else {
+        0.0
+    };
+    let ram_free_mb = sys.mem_total_mb.saturating_sub(sys.mem_used_mb);
+    vec![
+        Line::from(format!(
+            "RAM used   {:.1} / {:.1} GiB  {ram_pct:.0}%",
+            sys.mem_used_mb as f64 / 1024.0,
+            sys.mem_total_mb as f64 / 1024.0
+        )),
+        Line::from(format!("RAM free   {}", fmt_mb(ram_free_mb))),
+        Line::from(format!(
+            "Swap used  {}  {swap_pct:.0}%",
+            fmt_mb(sys.swap_used_mb)
+        )),
+        Line::from(format!("Swap free  {}", fmt_mb(sys.swap_free_mb))),
+        Line::from(format!("Swap total {}", fmt_mb(sys.swap_total_mb))),
+    ]
+}
+
+fn panel_network(app: &App) -> Vec<Line<'static>> {
+    let sys = &app.system;
+    let mut lines = vec![
+        Line::from(format!("Download   {}", fmt_rate(sys.net_rx_bps))),
+        Line::from(format!("Upload     {}", fmt_rate(sys.net_tx_bps))),
+        Line::from(format!("Total down {}", fmt_bytes(sys.net_rx_total))),
+        Line::from(format!("Total up   {}", fmt_bytes(sys.net_tx_total))),
+    ];
+    for (iface, ip) in sys.net_addrs.iter().take(2) {
+        lines.push(Line::from(format!("{iface}  {ip}")));
+    }
+    lines
+}
+
+fn panel_disk(app: &App) -> Vec<Line<'static>> {
+    let sys = &app.system;
+    let sys_pct = if sys.sys_total_mb > 0 {
+        sys.sys_used_mb as f64 / sys.sys_total_mb as f64 * 100.0
+    } else {
+        0.0
+    };
+    let home_pct = if sys.home_total_mb > 0 {
+        sys.home_used_mb as f64 / sys.home_total_mb as f64 * 100.0
+    } else {
+        0.0
+    };
+    vec![
+        Line::from(format!("Read       {}", fmt_rate(sys.disk_read_bps))),
+        Line::from(format!("Write      {}", fmt_rate(sys.disk_write_bps))),
+        Line::from(format!(
+            "System     {:.1} / {:.1} GiB  {sys_pct:.0}%",
+            sys.sys_used_mb as f64 / 1024.0,
+            sys.sys_total_mb as f64 / 1024.0
+        )),
+        Line::from(format!("  free     {}", fmt_mb(sys.sys_free_mb))),
+        Line::from(format!(
+            "Home       {:.1} / {:.1} GiB  {home_pct:.0}%",
+            sys.home_used_mb as f64 / 1024.0,
+            sys.home_total_mb as f64 / 1024.0
+        )),
+        Line::from(format!("  free     {}", fmt_mb(sys.home_free_mb))),
+    ]
+}
+
+fn panel_cpu(app: &App) -> Vec<Line<'static>> {
+    let sys = &app.system;
+    vec![
+        Line::from(format!("Usage      {:.1}%", sys.cpu_pct)),
+        Line::from(format!(
+            "Freq       {:.1} / {:.1} GHz",
+            sys.cpu_freq_avg_ghz, sys.cpu_freq_max_current_ghz
+        )),
+        Line::from(format!(
+            "Temp       {}",
+            sys.cpu_temp_c
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "-".into())
+        )),
+        Line::from(format!("Load       {:.2} / {:.2}", sys.load1, sys.load5)),
+        Line::from(format!(
+            "Service    {:.1}%  {} MB",
+            sys.proc_cpu_pct, sys.proc_rss_mb
+        )),
+    ]
+}
+
+fn panel_gpu(app: &App) -> Vec<Line<'static>> {
+    let sys = &app.system;
+    let mut lines = Vec::new();
+    for index in 0..3 {
+        if let Some(gpu) = sys.gpus.iter().find(|g| g.index == index) {
+            let busy = gpu
+                .busy_pct
+                .map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "-".into());
+            let vram = match (gpu.vram_used_mb, gpu.vram_total_mb) {
+                (Some(used), Some(total)) => format!("{used}/{total}M"),
+                _ => "-".into(),
+            };
+            let temp = gpu
+                .temp_c
+                .map(|v| format!("{v:.0}C"))
+                .unwrap_or_else(|| "-".into());
+            let power = gpu
+                .power_w
+                .map(|v| format!("{v:.0}W"))
+                .unwrap_or_else(|| "-".into());
+            lines.push(Line::from(format!(
+                "GPU{index}  {busy}  {vram}  {temp}  {power}"
+            )));
+        } else {
+            lines.push(Line::from(format!("GPU{index}  not detected")));
+        }
+    }
+    lines
+}
+
+fn panel_top(app: &App) -> Vec<Line<'static>> {
+    let mut procs: Vec<&crate::proc::ProcInfo> = app.procs.iter().collect();
+    procs.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.rss_mb.cmp(&a.rss_mb))
+    });
+    if procs.is_empty() {
+        return vec![Line::from("No process data")];
+    }
+    procs
+        .into_iter()
+        .take(5)
+        .map(|proc_info| {
+            let command = proc_info
+                .cmd
+                .split_whitespace()
+                .next()
+                .unwrap_or(&proc_info.cmd);
+            let name = command.rsplit('/').next().unwrap_or(command);
+            let name: String = name.chars().take(24).collect();
+            Line::from(format!(
+                "{:>5.1}% {:>7}M  {}",
+                proc_info.cpu_pct, proc_info.rss_mb, name
+            ))
+        })
+        .collect()
+}
+
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(area);
+    let header = Row::new(vec!["", "Name", "Address", "API Key"])
+        .style(Style::default().add_modifier(Modifier::BOLD));
+    let rows: Vec<Row> = app
+        .config
+        .backends
+        .iter()
+        .enumerate()
+        .map(|(index, backend)| {
+            let active = if index == app.config.active { "●" } else { " " };
+            let style = if index == app.selected {
+                Style::default().bg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(active),
+                Cell::from(backend.name.clone()),
+                Cell::from(backend.url.clone()),
+                Cell::from(mask_key(&backend.api_key)),
+            ])
+            .style(style)
+        })
+        .collect();
+    let widths = [
+        Constraint::Length(2),
+        Constraint::Length(14),
+        Constraint::Min(24),
+        Constraint::Length(18),
+    ];
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .block(Block::bordered().title(" Backends "));
+    frame.render_widget(table, parts[0]);
+
+    let help = vec![
+        Line::from("↑/↓ select   Enter activate   a add   d delete"),
+        Line::from("u URL   k Key   n Name   p poll interval (ms)"),
+        Line::from("s pause/resume   e export CSV   q quit"),
+        Line::from("dashboard: memory network disk cpu gpu top"),
+        Line::from("dashboard: edit panels / max_columns in config"),
+        Line::from(Span::styled(
+            " Config: ~/.config/ct2mon/config.json",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(Text::from(help)).block(Block::bordered().title(" Keys ")),
+        parts[1],
+    );
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let mode = if app.monitoring {
+        "monitoring: on (s pause)"
+    } else {
+        "monitoring: off (s start)"
+    };
+    let hint = match app.tab {
+        Tab::System => "s sort  r reverse  / filter  ↑↓ scroll",
+        Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p",
+        _ => "Tab switch  1-4 pages  e export CSV",
+    };
+    let line = Line::from(vec![
+        Span::styled(" q quit ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
+        Span::raw(format!("  {}   {}", hint, mode)),
+    ]);
+    frame.render_widget(Paragraph::new(line).block(Block::bordered()), area);
+}
+
+fn draw_input(frame: &mut Frame, input: &InputState) {
+    let area = centered_rect(60, 20, frame.area());
+    frame.render_widget(Clear, area);
+    let title = match input.field {
+        Field::Url => " Edit URL ",
+        Field::Key => " Edit API Key ",
+        Field::Name => " Edit name ",
+        Field::Poll => " Poll interval (ms, 200-10000) ",
+        Field::Filter => " Filter processes (empty = all) ",
+    };
+    let text = Text::from(vec![
+        Line::from(input.buffer.clone()),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Enter save   Esc cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(Block::bordered().title(title))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(area);
+    let horizontal = Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(vertical[1]);
+    horizontal[1]
+}
+
+fn fmt_mb(mb: u64) -> String {
+    if mb >= 1024 {
+        format!("{:.1} GiB", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} MiB")
+    }
+}
+
+fn fmt_rate(bps: f64) -> String {
+    if bps >= 1024.0 * 1024.0 {
+        format!("{:.1} MiB/s", bps / 1024.0 / 1024.0)
+    } else if bps >= 1024.0 {
+        format!("{:.1} KiB/s", bps / 1024.0)
+    } else {
+        format!("{bps:.0} B/s")
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.1} GiB", bytes as f64 / GB)
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MiB", bytes as f64 / MB)
+    } else {
+        format!("{} KiB", bytes / 1024)
+    }
+}
+
+fn fmt_clock(ts: f64) -> String {
+    let secs = ts as u64 + 8 * 3600;
+    format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+fn mask_key(key: &str) -> String {
+    if key.len() <= 6 {
+        "*".repeat(key.len())
+    } else {
+        format!("{}***{}", &key[..3], &key[key.len() - 3..])
+    }
+}
+
+trait DefaultBackend {
+    fn unwrap_or_default_backend(self) -> crate::config::Backend;
+}
+
+impl DefaultBackend for Option<crate::config::Backend> {
+    fn unwrap_or_default_backend(self) -> crate::config::Backend {
+        self.unwrap_or_else(|| crate::config::Backend {
+            name: "none".into(),
+            url: "-".into(),
+            api_key: String::new(),
+        })
+    }
+}

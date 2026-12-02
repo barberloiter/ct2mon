@@ -1,0 +1,5 @@
+/target/
+/dist/
+*.tar.gz
+*.deb
+SHA256SUMS

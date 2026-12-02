@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+APP="${SELF_DIR}/ct2mon"
+if [ ! -x "$APP" ]; then
+    APP="ct2mon"
+fi
+
+if [ -t 0 ] && [ -t 1 ]; then
+    exec "$APP"
+fi
+
+if [ -n "${TERMINAL:-}" ]; then
+    exec ${TERMINAL} -e "$APP"
+fi
+
+for term in konsole gnome-terminal xfce4-terminal tilix kitty alacritty x-terminal-emulator xterm; do
+    command -v "$term" >/dev/null 2>&1 || continue
+    case "$term" in
+        gnome-terminal) exec "$term" -- "$APP" ;;
+        *) exec "$term" -e "$APP" ;;
+    esac
+done
+
+echo "ct2mon-launch: no terminal emulator found" >&2
+exit 1
