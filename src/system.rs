@@ -12,6 +12,14 @@ pub struct GpuInfo {
     pub vram_used_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
     pub temp_c: Option<f64>,
+    /// Memory/junction temperature (`temp3_input` or the sensor labelled mem).
+    pub mem_temp_c: Option<f64>,
+    /// Current core clock in MHz.
+    pub freq_mhz: Option<f64>,
+    /// Current memory clock in MHz.
+    pub mem_freq_mhz: Option<f64>,
+    /// Fan speed in RPM (`fan1_input`).
+    pub fan_rpm: Option<f64>,
     pub power_w: Option<f64>,
     /// True when `power_w` came from `power1_average` (a smoothed value)
     /// instead of the instantaneous `power1_input`.
@@ -576,6 +584,21 @@ fn read_gpus() -> Vec<GpuInfo> {
                 .as_ref()
                 .map(|path| read_gpu_power(path))
                 .unwrap_or((None, false));
+            let temp_c = hwmon
+                .as_ref()
+                .and_then(|hwmon| read_u64(hwmon.join("temp1_input")))
+                .map(|v| v as f64 / 1000.0);
+            let mem_temp_c = hwmon.as_ref().and_then(|hwmon| read_gpu_mem_temp(hwmon));
+            let freq_mhz = hwmon
+                .as_ref()
+                .and_then(|hwmon| read_gpu_freq(&device, hwmon, 1));
+            let mem_freq_mhz = hwmon
+                .as_ref()
+                .and_then(|hwmon| read_gpu_freq(&device, hwmon, 2));
+            let fan_rpm = hwmon
+                .as_ref()
+                .and_then(|hwmon| read_u64(hwmon.join("fan1_input")))
+                .map(|v| v as f64);
             GpuInfo {
                 index,
                 busy_pct: read_u64(device.join("gpu_busy_percent")).map(|v| v as f64),
@@ -583,10 +606,11 @@ fn read_gpus() -> Vec<GpuInfo> {
                     .map(|v| v / 1024 / 1024),
                 vram_total_mb: read_u64(device.join("mem_info_vram_total"))
                     .map(|v| v / 1024 / 1024),
-                temp_c: hwmon
-                    .as_ref()
-                    .and_then(|hwmon| read_u64(hwmon.join("temp1_input")))
-                    .map(|v| v as f64 / 1000.0),
+                temp_c,
+                mem_temp_c,
+                freq_mhz,
+                mem_freq_mhz,
+                fan_rpm,
                 power_w,
                 power_is_average,
             }
@@ -633,6 +657,70 @@ fn microwatts_to_watts(value: u64) -> f64 {
     value as f64 / 1_000_000.0
 }
 
+/// Memory temperature. Prefer the sensor whose label mentions "mem"; AMD
+/// exposes edge (`temp1`), junction (`temp2`) and memory (`temp3`) sensors, so
+/// fall back to `temp3_input` when the labels are absent.
+fn read_gpu_mem_temp(hwmon: &Path) -> Option<f64> {
+    if let Ok(entries) = fs::read_dir(hwmon) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(stem) = name.strip_suffix("_label") else {
+                continue;
+            };
+            let label = fs::read_to_string(entry.path()).unwrap_or_default();
+            if label.to_ascii_lowercase().contains("mem") {
+                if let Some(value) = read_u64(hwmon.join(format!("{stem}_input"))) {
+                    return Some(value as f64 / 1000.0);
+                }
+            }
+        }
+    }
+    read_u64(hwmon.join("temp3_input")).map(|value| value as f64 / 1000.0)
+}
+
+/// Current GPU core (1) or memory (2) clock in MHz. `freq*_input` from hwmon
+/// is in Hz; `pp_dpm_*` lists all states and marks the active one with `*`.
+fn read_gpu_freq(device: &Path, hwmon: &Path, which: u8) -> Option<f64> {
+    let input = if which == 1 {
+        "freq1_input"
+    } else {
+        "freq2_input"
+    };
+    if let Some(hz) = read_u64(hwmon.join(input)) {
+        if hz > 0 {
+            return Some(hz as f64 / 1_000_000.0);
+        }
+    }
+    let dpm = if which == 1 {
+        "pp_dpm_sclk"
+    } else {
+        "pp_dpm_mclk"
+    };
+    read_active_dpm_mhz(&device.join(dpm))
+}
+
+fn read_active_dpm_mhz(path: &Path) -> Option<f64> {
+    let text = fs::read_to_string(path).ok()?;
+    text.lines()
+        .find(|line| line.trim_end().ends_with('*'))
+        .and_then(parse_mhz)
+}
+
+/// Parse `860Mhz` (case-insensitive) from a `pp_dpm_*` line such as
+/// `1: 860Mhz *`.
+fn parse_mhz(line: &str) -> Option<f64> {
+    for token in line.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(number) = lower.strip_suffix("mhz") {
+            if let Ok(value) = number.trim_end_matches(':').trim().parse::<f64>() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,6 +729,14 @@ mod tests {
     fn hwmon_microwatts_become_watts() {
         assert!((microwatts_to_watts(15_000_000) - 15.0).abs() < 1e-9);
         assert!((microwatts_to_watts(36_002_000) - 36.002).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dpm_active_line_yields_mhz() {
+        assert_eq!(parse_mhz("1: 860Mhz *"), Some(860.0));
+        assert_eq!(parse_mhz("0: 500MHz"), Some(500.0));
+        assert_eq!(parse_mhz("1: 350mhz *"), Some(350.0));
+        assert_eq!(parse_mhz("not a clock"), None);
     }
 
     /// Run with:
@@ -654,12 +750,17 @@ mod tests {
         assert!(!gpus.is_empty(), "no DRM cards found");
         for gpu in &gpus {
             println!(
-                "GPU{} busy={:?}% vram={:?}/{:?} MB temp={:?}C power={:?}W avg={}",
+                "GPU{} busy={:?}% vram={:?}/{:?} MB temp={:?}C mem={:?}C \
+                 freq={:?}MHz memfreq={:?}MHz fan={:?}RPM power={:?}W avg={}",
                 gpu.index,
                 gpu.busy_pct.map(|v| v.round()),
                 gpu.vram_used_mb,
                 gpu.vram_total_mb,
                 gpu.temp_c.map(|v| v.round()),
+                gpu.mem_temp_c.map(|v| v.round()),
+                gpu.freq_mhz.map(|v| v.round()),
+                gpu.mem_freq_mhz.map(|v| v.round()),
+                gpu.fan_rpm.map(|v| v.round()),
                 gpu.power_w.map(|v| (v * 10.0).round() / 10.0),
                 gpu.power_is_average
             );
