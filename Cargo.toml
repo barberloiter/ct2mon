@@ -11,6 +11,14 @@ crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1.0", optional = true }
+
+[features]
+default = ["tls"]
+# Enables https:// backends. Drop it (--no-default-features) to build without
+# the TLS stack, e.g. for air-gapped or offline packaging.
+tls = ["dep:rustls", "dep:webpki-roots"]
 
 [profile.release]
 strip = true
