@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -11,9 +11,12 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use ratatui::backend::Backend as RatatuiBackend;
 use ratatui::Terminal;
 
-use crate::api::{self, Snapshot};
-use crate::config::{Backend, Config};
+use crate::api::{self, Recent, Snapshot};
+use crate::capture::Sniffer;
+use crate::config::{Backend, Config, Mode};
+use crate::metrics::{self, RateTracker, SourceKind};
 use crate::proc::{ProcInfo, ProcSampler};
+use crate::proxy::ProxyHandle;
 use crate::system::{SystemSampler, SystemStats};
 use crate::ui;
 
@@ -30,7 +33,10 @@ pub enum Field {
     Url,
     Key,
     Name,
+    Model,
     Poll,
+    Probe,
+    ProxyListen,
     Filter,
 }
 
@@ -95,6 +101,7 @@ pub struct InputState {
     pub buffer: String,
 }
 
+/// One point of the dashboard history and the CSV export.
 pub struct Sample {
     pub ts: u64,
     pub in_tps: f64,
@@ -105,10 +112,73 @@ pub struct Sample {
     pub errors: u64,
 }
 
+/// What the worker thread is currently reading from the backend.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Stats,
+    Metrics,
+    Slots,
+    Capture,
+    Probe,
+    /// The backend exposes no usage endpoint and probe mode is off.
+    Unavailable,
+}
+
+impl Source {
+    pub fn kind(self) -> SourceKind {
+        match self {
+            Source::Stats => SourceKind::Stats,
+            Source::Metrics => SourceKind::Prometheus,
+            Source::Slots => SourceKind::Slots,
+            Source::Capture => SourceKind::Capture,
+            Source::Probe => SourceKind::Probe,
+            Source::Unavailable => SourceKind::ModelsOnly,
+        }
+    }
+}
+
 pub struct Target {
     pub backend: Backend,
     pub poll_ms: u64,
+    pub probe_ms: u64,
+    pub probe_tokens: u64,
     pub enabled: bool,
+}
+
+/// Messages from the polling thread to the UI thread. Raw payloads: all rate
+/// math happens on the UI side so a single tracker owns the counter baseline.
+pub enum Update {
+    Snapshot(Snapshot),
+    Metrics(String),
+    Slots(String),
+    Probe {
+        seconds: f64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        route: &'static str,
+        /// False when the server reported no `usage` and the counts are assumed.
+        measured: bool,
+    },
+    Models(Vec<String>),
+    Source {
+        source: SourceKind,
+        service: api::ServiceKind,
+        note: String,
+    },
+    Error(String),
+}
+
+const POLL_TIMEOUT_MS: u64 = 2_000;
+/// llama.cpp `/slots` is cheap; poll it fast enough to look live.
+const SLOTS_POLL_MS: u64 = 250;
+
+/// Previous counters for one llama.cpp slot, used to turn the slot's
+/// per-request `n_decoded` into a monotonic token total.
+#[derive(Default)]
+struct SlotPrev {
+    task: u64,
+    decoded: u64,
+    input: u64,
 }
 
 pub struct App {
@@ -116,6 +186,7 @@ pub struct App {
     pub snapshot: Option<Snapshot>,
     pub error: Option<String>,
     pub samples: VecDeque<Sample>,
+    pub activity: VecDeque<Recent>,
     pub system: SystemStats,
     pub monitoring: bool,
     pub tab: Tab,
@@ -124,16 +195,40 @@ pub struct App {
     pub status: Option<(String, Instant)>,
     pub in_tps: f64,
     pub out_tps: f64,
+    pub engine_in_tps: Option<f64>,
+    pub engine_out_tps: Option<f64>,
+    /// Prompt tokens served from the engine prefix cache, per second.
+    pub cached_tps: Option<f64>,
+    /// Requests completed per second, when the backend counts them.
+    pub req_per_sec: Option<f64>,
+    pub rate_window: f64,
+    pub source: SourceKind,
+    pub source_note: String,
+    /// Detected backend family, shown next to the active source.
+    pub service: api::ServiceKind,
+    /// How fresh the displayed rates really are (live / 1s / after request).
+    pub precision: metrics::Precision,
+    pub models: Vec<String>,
     pub procs: Vec<ProcInfo>,
     pub proc_selected: usize,
     pub sort_key: SortKey,
     pub sort_desc: bool,
     pub filter: String,
     sampler: SystemSampler,
+    tracker: RateTracker,
     target: Arc<Mutex<Target>>,
-    rx: mpsc::Receiver<Result<Snapshot, String>>,
+    rx: mpsc::Receiver<Update>,
     proc_rx: mpsc::Receiver<Vec<ProcInfo>>,
     last_sys: Instant,
+    /// Built-in reverse proxy, when enabled in the config.
+    pub proxy: Option<ProxyHandle>,
+    /// True when the latest proxy samples contain estimated token counts.
+    pub proxy_estimated: bool,
+    proxy_last_event: u64,
+    slot_prev: HashMap<u64, SlotPrev>,
+    slot_totals: (u64, u64, u64),
+    /// Packet-capture fallback, running while the chosen source is capture.
+    capture_sniffer: Option<Sniffer>,
 }
 
 impl App {
@@ -145,27 +240,38 @@ impl App {
         config.active = config.active.min(config.backends.len() - 1);
         let backend = config.backends[config.active].clone();
 
+        // The proxy is a second token source: when it runs, the poller stops so
+        // counter deltas and proxy totals cannot be mixed in one tracker.
+        let mut proxy = None;
+        let mut startup_error = None;
+        let mut source = SourceKind::Stats;
+        let mut source_note = String::new();
+        if config.proxy.enabled {
+            match ProxyHandle::spawn(&config.proxy.listen, &backend.url, &backend.api_key) {
+                Ok(mut handle) => {
+                    handle.set_include_usage(config.proxy.include_usage);
+                    source = SourceKind::Proxy;
+                    source_note = format!(
+                        "proxy {} -> {} (client base_url {})",
+                        handle.listen,
+                        backend.url,
+                        handle.base_url()
+                    );
+                    proxy = Some(handle);
+                }
+                Err(err) => startup_error = Some(err),
+            }
+        }
+        let proxy_active = proxy.is_some();
+
         let target = Arc::new(Mutex::new(Target {
             backend,
-            poll_ms: config.poll_ms.max(200),
-            enabled: true,
+            poll_ms: config.poll_ms,
+            probe_ms: config.probe_ms,
+            probe_tokens: config.probe_tokens,
+            enabled: !proxy_active,
         }));
-
-        let (tx, rx) = mpsc::channel();
-        let worker = target.clone();
-        thread::spawn(move || loop {
-            let (backend, poll_ms, enabled) = {
-                let guard = worker.lock().unwrap();
-                (guard.backend.clone(), guard.poll_ms, guard.enabled)
-            };
-            if enabled {
-                let result = api::fetch(&backend, 1200);
-                if tx.send(result).is_err() {
-                    return;
-                }
-            }
-            thread::sleep(Duration::from_millis(poll_ms.max(200)));
-        });
+        let rx = spawn_worker(target.clone());
 
         let (proc_tx, proc_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -179,11 +285,15 @@ impl App {
             }
         });
 
+        let mut sampler = SystemSampler::new();
+        sampler.set_backend_port(config.backends[config.active].port());
+
         Self {
             config,
             snapshot: None,
-            error: None,
+            error: startup_error,
             samples: VecDeque::new(),
+            activity: VecDeque::new(),
             system: SystemStats::default(),
             monitoring: true,
             tab: Tab::Dashboard,
@@ -192,16 +302,37 @@ impl App {
             status: None,
             in_tps: 0.0,
             out_tps: 0.0,
+            engine_in_tps: None,
+            engine_out_tps: None,
+            cached_tps: None,
+            req_per_sec: None,
+            rate_window: 0.0,
+            source,
+            source_note,
+            service: api::ServiceKind::Unknown,
+            precision: if proxy_active {
+                metrics::Precision::Live
+            } else {
+                metrics::Precision::None
+            },
+            models: Vec::new(),
             procs: Vec::new(),
             proc_selected: 0,
             sort_key: SortKey::Cpu,
             sort_desc: true,
             filter: String::new(),
-            sampler: SystemSampler::new(),
+            sampler,
+            tracker: RateTracker::default(),
             target,
             rx,
             proc_rx,
             last_sys: Instant::now() - Duration::from_secs(2),
+            proxy,
+            proxy_estimated: false,
+            proxy_last_event: 0,
+            slot_prev: HashMap::new(),
+            slot_totals: (0, 0, 0),
+            capture_sniffer: None,
         }
     }
 
@@ -221,13 +352,55 @@ impl App {
     }
 
     fn drain(&mut self) {
-        while let Ok(result) = self.rx.try_recv() {
-            match result {
-                Ok(snapshot) => {
-                    self.error = None;
-                    self.apply_snapshot(snapshot);
+        while let Ok(update) = self.rx.try_recv() {
+            // While the proxy owns the token counters, ignore late polling
+            // updates (a runtime toggle can leave one queued).
+            if self.proxy.is_some()
+                && matches!(
+                    &update,
+                    Update::Snapshot(_)
+                        | Update::Metrics(_)
+                        | Update::Slots(_)
+                        | Update::Probe { .. }
+                        | Update::Source { .. }
+                )
+            {
+                continue;
+            }
+            match update {
+                Update::Snapshot(snapshot) => self.apply_stats(snapshot),
+                Update::Metrics(body) => self.apply_metrics(body),
+                Update::Slots(body) => self.apply_slots(&body),
+                Update::Probe {
+                    seconds,
+                    prompt_tokens,
+                    completion_tokens,
+                    route,
+                    measured,
+                } => self.apply_probe(seconds, prompt_tokens, completion_tokens, route, measured),
+                Update::Models(models) => self.models = models,
+                Update::Source {
+                    source,
+                    service,
+                    note,
+                } => {
+                    if source != self.source || service != self.service {
+                        // Never difference totals from two different sources.
+                        self.tracker = RateTracker::default();
+                        self.in_tps = 0.0;
+                        self.out_tps = 0.0;
+                    }
+                    self.source = source;
+                    self.service = service;
+                    self.source_note = note;
+                    self.precision = precision_for(source, service);
+                    if source != SourceKind::Slots {
+                        self.slot_prev.clear();
+                        self.slot_totals = (0, 0, 0);
+                    }
+                    self.sync_capture_sniffer(source);
                 }
-                Err(err) => self.error = Some(err),
+                Update::Error(err) => self.error = Some(err),
             }
         }
         while let Ok(list) = self.proc_rx.try_recv() {
@@ -235,6 +408,427 @@ impl App {
             if self.proc_selected >= self.procs.len() {
                 self.proc_selected = self.procs.len().saturating_sub(1);
             }
+        }
+    }
+
+    /// ct2 translation backend: use its per-second buckets when present.
+    fn apply_stats(&mut self, snapshot: Snapshot) {
+        let now_secs = unix_now() as i64;
+        let window = 5i64;
+        let mut input_sum = 0i64;
+        let mut output_sum = 0i64;
+        let bucketed = snapshot.has_buckets();
+        for bucket in &snapshot.buckets {
+            if bucket.len() >= 5 && bucket[0] > now_secs - window {
+                input_sum += bucket[1];
+                output_sum += bucket[2];
+            }
+        }
+        if bucketed {
+            self.source = SourceKind::Stats;
+            self.in_tps = input_sum.max(0) as f64 / window as f64;
+            self.out_tps = output_sum.max(0) as f64 / window as f64;
+            self.rate_window = window as f64;
+            self.engine_in_tps = None;
+            self.engine_out_tps = None;
+            self.cached_tps = None;
+            self.req_per_sec = None;
+        } else {
+            // A /stats endpoint without buckets: difference its totals.
+            let rates = self.tracker.update_totals(
+                Some(snapshot.input_tokens as f64),
+                Some(snapshot.output_tokens as f64),
+                None,
+                Some(snapshot.requests as f64),
+            );
+            self.apply_rates(&rates);
+        }
+
+        self.activity.clear();
+        for item in snapshot.recent.iter().take(60) {
+            self.activity.push_back(item.clone());
+        }
+        self.error = None;
+        self.snapshot = Some(snapshot);
+        self.push_history();
+    }
+
+    /// Prometheus counters: differenced by the tracker into tokens/second.
+    fn apply_metrics(&mut self, body: String) {
+        let rates = self.tracker.update_metrics(&body);
+        self.apply_rates(&rates);
+
+        let sample = self.tracker.latest().cloned();
+        if let Some(sample) = sample {
+            let snapshot = self.snapshot_from_metrics(&sample, &rates);
+            let span_ms = rates.window * 1000.0;
+            let input_delta = rates.input_delta.unwrap_or(0.0).max(0.0) as u64;
+            let output_delta = rates.output_delta.unwrap_or(0.0).max(0.0) as u64;
+            if input_delta > 0 || output_delta > 0 {
+                self.activity.push_front(Recent {
+                    ts: unix_now() as f64,
+                    endpoint: "aggregate".into(),
+                    route: "counter delta".into(),
+                    input_tokens: input_delta,
+                    output_tokens: output_delta,
+                    duration_ms: span_ms,
+                    status: 200,
+                });
+            }
+            trim(&mut self.activity, 60);
+            self.error = None;
+            self.snapshot = Some(snapshot);
+        } else {
+            self.error = Some("no token counters in /metrics".to_string());
+        }
+        self.push_history();
+    }
+
+    /// llama.cpp `/slots`: turn each slot's per-request `n_decoded` into a
+    /// monotonic total, so a request restarting at zero does not produce a
+    /// negative rate or a double count.
+    fn apply_slots(&mut self, body: &str) {
+        let value: serde_json::Value = match serde_json::from_str(body) {
+            Ok(value) => value,
+            Err(err) => {
+                self.error = Some(format!("failed to parse /slots: {err}"));
+                return;
+            }
+        };
+        let Some(slots) = value.as_array() else {
+            self.error = Some("/slots did not return an array".to_string());
+            return;
+        };
+
+        let mut input_delta = 0u64;
+        let mut output_delta = 0u64;
+        let mut req_delta = 0u64;
+        let mut in_flight = 0u64;
+
+        for slot in slots {
+            let id = slot.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let task = slot.get("id_task").and_then(|v| v.as_u64()).unwrap_or(0);
+            let processing = slot
+                .get("is_processing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let input_now = slot
+                .get("n_prompt_tokens_processed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let decoded_now: u64 = slot
+                .get("next_token")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|token| token.get("n_decoded").and_then(|v| v.as_u64()))
+                        .sum()
+                })
+                .unwrap_or(0);
+
+            let prev = self.slot_prev.entry(id).or_default();
+            if processing {
+                in_flight += 1;
+                if task != 0 && task != prev.task {
+                    req_delta += 1;
+                    prev.task = task;
+                    prev.decoded = 0;
+                    prev.input = 0;
+                }
+                if input_now >= prev.input {
+                    input_delta += input_now - prev.input;
+                } else {
+                    // New request reused the same task id.
+                    input_delta += input_now;
+                }
+                prev.input = input_now;
+                if decoded_now >= prev.decoded {
+                    output_delta += decoded_now - prev.decoded;
+                } else {
+                    output_delta += decoded_now;
+                }
+                prev.decoded = decoded_now;
+            } else {
+                // The next task starts from zero; tokens already observed were
+                // added on the previous poll.
+                prev.decoded = 0;
+                prev.input = 0;
+                if task != 0 {
+                    prev.task = task;
+                }
+            }
+        }
+
+        self.slot_totals.0 = self.slot_totals.0.saturating_add(input_delta);
+        self.slot_totals.1 = self.slot_totals.1.saturating_add(output_delta);
+        self.slot_totals.2 = self.slot_totals.2.saturating_add(req_delta);
+
+        let rates = self.tracker.update_slots(
+            Some(self.slot_totals.0 as f64),
+            Some(self.slot_totals.1 as f64),
+            Some(self.slot_totals.2 as f64),
+        );
+        self.apply_rates(&rates);
+
+        let mut snapshot = self.snapshot.clone().unwrap_or_default();
+        snapshot.input_tokens = self.slot_totals.0;
+        snapshot.output_tokens = self.slot_totals.1;
+        snapshot.requests = self.slot_totals.2;
+        snapshot.in_flight = in_flight;
+        snapshot.model = self.models.first().cloned();
+        self.error = None;
+        self.snapshot = Some(snapshot);
+        self.push_history();
+    }
+
+    /// Rates measured by our own probe request.
+    fn apply_probe(
+        &mut self,
+        seconds: f64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        route: &'static str,
+        measured: bool,
+    ) {
+        let rates = self.tracker.update_probe(prompt_tokens as f64, completion_tokens as f64, seconds);
+        self.source = SourceKind::Probe;
+        self.apply_rates(&rates);
+        if !measured {
+            self.status = Some(("server reported no usage: probe counts are assumed".into(), Instant::now()));
+        }
+
+        self.activity.push_front(Recent {
+            ts: unix_now() as f64,
+            endpoint: "ct2mon probe".into(),
+            route: route.into(),
+            input_tokens: prompt_tokens,
+            output_tokens: completion_tokens,
+            duration_ms: seconds * 1000.0,
+            status: 200,
+        });
+        trim(&mut self.activity, 60);
+
+        let mut snapshot = self.snapshot.clone().unwrap_or_default();
+        snapshot.in_flight = snapshot.in_flight.max(1);
+        snapshot.requests = snapshot.requests.saturating_add(1);
+        snapshot.output_tokens = snapshot.output_tokens.saturating_add(completion_tokens);
+        snapshot.input_tokens = snapshot.input_tokens.saturating_add(prompt_tokens);
+        snapshot.latency_p95_ms = seconds * 1000.0;
+        snapshot.latency_p50_ms = seconds * 1000.0;
+        self.error = None;
+        self.snapshot = Some(snapshot);
+        self.push_history();
+    }
+
+    fn apply_rates(&mut self, rates: &metrics::Rates) {
+        self.in_tps = rates.in_tps;
+        self.out_tps = rates.out_tps;
+        self.rate_window = rates.window;
+        self.engine_in_tps = rates.engine_in_tps;
+        self.engine_out_tps = rates.engine_out_tps;
+        self.cached_tps = rates.cached_tps;
+        self.req_per_sec = rates.req_per_sec;
+        self.source = self.tracker.source;
+        self.precision = precision_for(self.source, self.service);
+    }
+
+    fn snapshot_from_metrics(&mut self, sample: &metrics::Sample, rates: &metrics::Rates) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        snapshot.input_tokens = sample.input_tokens.unwrap_or(0.0).max(0.0) as u64;
+        snapshot.output_tokens = sample.output_tokens.unwrap_or(0.0).max(0.0) as u64;
+        snapshot.requests = sample.requests.unwrap_or(0.0).max(0.0) as u64;
+        snapshot.errors = sample.errors.unwrap_or(0.0).max(0.0) as u64;
+        snapshot.in_flight = sample.running.unwrap_or(0.0).max(0.0) as u64;
+        snapshot.queued = sample
+            .waiting
+            .filter(|value| *value > 0.0)
+            .map(|value| value as u64);
+
+        // Latency: prefer a server histogram, otherwise derive it from the
+        // counters we already differenced.
+        if let Some(hist) = sample.e2e.as_ref().or(sample.ttft.as_ref()) {
+            snapshot.latency_p50_ms = hist.quantile(0.5).unwrap_or(0.0) * 1000.0;
+            snapshot.latency_p95_ms = hist.quantile(0.95).unwrap_or(0.0) * 1000.0;
+        }
+        if snapshot.latency_p50_ms == 0.0 {
+            if let Some(req_per_sec) = rates.req_per_sec {
+                if req_per_sec > 0.0 {
+                    snapshot.latency_p50_ms = 1000.0 / req_per_sec;
+                }
+            }
+        }
+        snapshot.model = self.models.first().cloned();
+        snapshot
+    }
+
+    fn push_history(&mut self) {
+        let snapshot = self.snapshot.clone().unwrap_or_default();
+        self.samples.push_back(Sample {
+            ts: unix_now(),
+            in_tps: self.in_tps,
+            out_tps: self.out_tps,
+            in_flight: snapshot.in_flight,
+            p50: snapshot.latency_p50_ms,
+            p95: snapshot.latency_p95_ms,
+            errors: snapshot.errors,
+        });
+        while self.samples.len() > 3600 {
+            self.samples.pop_front();
+        }
+    }
+
+    fn sample_system(&mut self) {
+        if self.last_sys.elapsed() >= Duration::from_millis(1000) {
+            self.system = self.sampler.sample();
+            self.sample_proxy();
+            self.sample_capture();
+            self.last_sys = Instant::now();
+        }
+        if let Some((_, at)) = &self.status {
+            if at.elapsed() > Duration::from_secs(4) {
+                self.status = None;
+            }
+        }
+    }
+
+    /// Fold the proxy's cumulative counters into the same rate tracker the
+    /// polling sources use. Runs once per second.
+    fn sample_proxy(&mut self) {
+        if !self.monitoring {
+            return;
+        }
+        let Some(proxy) = self.proxy.as_ref() else {
+            return;
+        };
+        let snapshot = proxy.snapshot();
+
+        let rates = self.tracker.update_proxy(
+            Some(snapshot.input_tokens as f64),
+            Some(snapshot.output_tokens as f64),
+            Some(snapshot.requests as f64),
+        );
+        self.apply_rates(&rates);
+
+        let mut fresh: Vec<&crate::proxy::ProxyEvent> = snapshot
+            .recent
+            .iter()
+            .filter(|event| event.id > self.proxy_last_event)
+            .collect();
+        fresh.sort_by_key(|event| event.id);
+        for event in fresh {
+            self.proxy_last_event = self.proxy_last_event.max(event.id);
+            self.activity.push_front(Recent {
+                ts: event.ts,
+                endpoint: if event.estimated {
+                    "proxy (est.)".into()
+                } else {
+                    "proxy".into()
+                },
+                route: event.route.clone(),
+                input_tokens: event.input_tokens,
+                output_tokens: event.output_tokens,
+                duration_ms: event.duration_ms,
+                status: event.status,
+            });
+        }
+        trim(&mut self.activity, 60);
+
+        let durations: Vec<f64> = snapshot
+            .recent
+            .iter()
+            .rev()
+            .take(50)
+            .map(|event| event.duration_ms)
+            .collect();
+
+        let mut current = self.snapshot.clone().unwrap_or_default();
+        current.input_tokens = snapshot.input_tokens;
+        current.output_tokens = snapshot.output_tokens;
+        current.requests = snapshot.requests;
+        current.errors = snapshot.errors;
+        current.in_flight = snapshot.in_flight;
+        current.latency_p50_ms = percentile(&durations, 0.50);
+        current.latency_p95_ms = percentile(&durations, 0.95);
+        if current.model.is_none() {
+            current.model = snapshot
+                .recent
+                .iter()
+                .rev()
+                .find_map(|event| event.model.clone());
+        }
+        self.snapshot = Some(current);
+        self.proxy_estimated = snapshot
+            .recent
+            .iter()
+            .rev()
+            .take(8)
+            .any(|event| event.estimated)
+            || (snapshot.requests > 0 && snapshot.estimated_requests == snapshot.requests);
+        self.error = snapshot.last_error;
+        self.push_history();
+    }
+
+    /// Fold the packet-capture counters into the same tracker. Runs once per
+    /// second while the chosen source is capture.
+    fn sample_capture(&mut self) {
+        if !self.monitoring {
+            return;
+        }
+        let Some(sniffer) = self.capture_sniffer.as_ref() else {
+            return;
+        };
+        let Some(counts) = sniffer.poll() else {
+            return;
+        };
+        let rates = self.tracker.update_capture(
+            Some(counts.input_tokens as f64),
+            Some(counts.output_tokens as f64),
+            Some(counts.requests as f64),
+        );
+        self.apply_rates(&rates);
+
+        let mut current = self.snapshot.clone().unwrap_or_default();
+        current.input_tokens = counts.input_tokens;
+        current.output_tokens = counts.output_tokens;
+        current.requests = counts.requests;
+        if current.model.is_none() {
+            current.model = self.models.first().cloned();
+        }
+        self.snapshot = Some(current);
+        self.push_history();
+    }
+
+    /// Start or stop the packet-capture fallback in response to source
+    /// changes. Capture is exclusive: while it runs, the HTTP poller is left
+    /// idle (see the `Source::Capture` arm), so tokens are never counted by
+    /// two sources at once.
+    fn sync_capture_sniffer(&mut self, source: SourceKind) {
+        let want = source == SourceKind::Capture;
+        if !want {
+            if let Some(mut sniffer) = self.capture_sniffer.take() {
+                sniffer.stop();
+            }
+            return;
+        }
+        if self.capture_sniffer.is_some() {
+            return;
+        }
+        let Some(backend) = self.config.backends.get(self.config.active) else {
+            return;
+        };
+        if backend.url.starts_with("https://") {
+            self.error = Some(
+                "capture cannot parse HTTPS traffic: use proxy or a plaintext HTTP backend"
+                    .to_string(),
+            );
+            return;
+        }
+        let Ok((host, port)) = api::parse_http_url(&backend.url).map(|(h, p, _)| (h, p)) else {
+            return;
+        };
+        match Sniffer::spawn(&host, port) {
+            Ok(sniffer) => self.capture_sniffer = Some(sniffer),
+            Err(err) => self.error = Some(err),
         }
     }
 
@@ -258,54 +852,6 @@ impl App {
             }
         });
         items
-    }
-
-    fn apply_snapshot(&mut self, snapshot: Snapshot) {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let window = 5i64;
-        let mut input_sum = 0i64;
-        let mut output_sum = 0i64;
-        for bucket in &snapshot.buckets {
-            if bucket.len() >= 5 && bucket[0] > now_secs - window {
-                input_sum += bucket[1];
-                output_sum += bucket[2];
-            }
-        }
-        self.in_tps = input_sum.max(0) as f64 / window as f64;
-        self.out_tps = output_sum.max(0) as f64 / window as f64;
-
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.samples.push_back(Sample {
-            ts,
-            in_tps: self.in_tps,
-            out_tps: self.out_tps,
-            in_flight: snapshot.in_flight,
-            p50: snapshot.latency_p50_ms,
-            p95: snapshot.latency_p95_ms,
-            errors: snapshot.errors,
-        });
-        while self.samples.len() > 3600 {
-            self.samples.pop_front();
-        }
-        self.snapshot = Some(snapshot);
-    }
-
-    fn sample_system(&mut self) {
-        if self.last_sys.elapsed() >= Duration::from_millis(1000) {
-            self.system = self.sampler.sample();
-            self.last_sys = Instant::now();
-        }
-        if let Some((_, at)) = &self.status {
-            if at.elapsed() > Duration::from_secs(4) {
-                self.status = None;
-            }
-        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -376,7 +922,11 @@ impl App {
             KeyCode::Char('4') => self.tab = Tab::Settings,
             KeyCode::Char('s') => {
                 self.monitoring = !self.monitoring;
-                self.target.lock().unwrap().enabled = self.monitoring;
+                self.target.lock().unwrap().enabled = self.monitoring && self.proxy.is_none();
+                if !self.monitoring {
+                    // Drop the baseline so resuming does not show a burst.
+                    self.tracker.reset();
+                }
                 let msg = if self.monitoring {
                     "monitoring enabled"
                 } else {
@@ -403,6 +953,8 @@ impl App {
                     name: format!("backend{index}"),
                     url: "http://127.0.0.1:8085".into(),
                     api_key,
+                    mode: Mode::Auto,
+                    model: String::new(),
                 });
                 self.selected = self.config.backends.len() - 1;
                 self.open_input(Field::Url);
@@ -417,24 +969,64 @@ impl App {
                         self.selected = self.config.backends.len() - 1;
                     }
                     self.config.save();
-                    self.update_target();
+                    self.reset_view();
                 }
             }
             KeyCode::Char('u') => self.open_input(Field::Url),
             KeyCode::Char('k') => self.open_input(Field::Key),
             KeyCode::Char('n') => self.open_input(Field::Name),
             KeyCode::Char('p') => self.open_input(Field::Poll),
+            KeyCode::Char('m') => {
+                let index = self.selected_index();
+                self.config.backends[index].mode = self.config.backends[index].mode.next();
+                self.config.save();
+                self.reset_view();
+                let mode = self.config.backends[index].mode.label();
+                self.status = Some((format!("source mode: {mode}"), Instant::now()));
+            }
+            KeyCode::Char('o') => self.open_input(Field::Probe),
+            KeyCode::Char('M') => self.open_input(Field::Model),
+            KeyCode::Char('x') => self.toggle_proxy(),
+            KeyCode::Char('X') => self.open_input(Field::ProxyListen),
             KeyCode::Enter => {
                 if self.tab == Tab::Settings {
                     self.config.active = self.selected.min(self.config.backends.len() - 1);
                     self.config.save();
-                    self.update_target();
+                    self.reset_view();
                     self.status = Some(("backend switched".into(), Instant::now()));
                 }
             }
             _ => {}
         }
         false
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected.min(self.config.backends.len().saturating_sub(1))
+    }
+
+    /// Drop every derived value so a new backend or mode starts from scratch.
+    fn reset_view(&mut self) {
+        self.tracker.reset();
+        self.snapshot = None;
+        self.samples.clear();
+        self.activity.clear();
+        self.models.clear();
+        self.in_tps = 0.0;
+        self.out_tps = 0.0;
+        self.engine_in_tps = None;
+        self.engine_out_tps = None;
+        self.cached_tps = None;
+        self.req_per_sec = None;
+        self.rate_window = 0.0;
+        self.source_note = String::new();
+        self.error = None;
+        self.proxy_estimated = false;
+        self.proxy_last_event = 0;
+        if let Some(proxy) = self.proxy.as_ref() {
+            proxy.reset_counters();
+        }
+        self.update_target();
     }
 
     fn open_input(&mut self, field: Field) {
@@ -445,12 +1037,15 @@ impl App {
             });
             return;
         }
-        let index = self.selected.min(self.config.backends.len().saturating_sub(1));
+        let index = self.selected_index();
         let buffer = match field {
             Field::Url => self.config.backends[index].url.clone(),
             Field::Key => self.config.backends[index].api_key.clone(),
             Field::Name => self.config.backends[index].name.clone(),
+            Field::Model => self.config.backends[index].model.clone(),
             Field::Poll => self.config.poll_ms.to_string(),
+            Field::Probe => self.config.probe_ms.to_string(),
+            Field::ProxyListen => self.config.proxy.listen.clone(),
             Field::Filter => self.filter.clone(),
         };
         self.input = Some(InputState { field, buffer });
@@ -486,36 +1081,152 @@ impl App {
         if field == Field::Poll {
             if let Ok(ms) = value.parse::<u64>() {
                 self.config.poll_ms = ms.clamp(200, 10_000);
-                self.update_target();
                 self.config.save();
+                self.update_target();
             }
             return;
         }
-        let index = self.selected.min(self.config.backends.len().saturating_sub(1));
+        if field == Field::Probe {
+            if let Ok(ms) = value.parse::<u64>() {
+                self.config.probe_ms = ms.clamp(2_000, 120_000);
+                self.config.save();
+                self.update_target();
+                self.status = Some((
+                    format!("probe every {} ms", self.config.probe_ms),
+                    Instant::now(),
+                ));
+            }
+            return;
+        }
+        if field == Field::ProxyListen {
+            if !value.is_empty() && value != self.config.proxy.listen {
+                self.config.proxy.listen = value;
+                self.config.save();
+                if self.proxy.is_some() {
+                    self.restart_proxy();
+                }
+            }
+            return;
+        }
+        let index = self.selected_index();
         match field {
             Field::Url => self.config.backends[index].url = value,
             Field::Key => self.config.backends[index].api_key = value,
             Field::Name => self.config.backends[index].name = value,
-            Field::Poll | Field::Filter => {}
+            Field::Model => self.config.backends[index].model = value,
+            Field::Poll | Field::Probe | Field::ProxyListen | Field::Filter => {}
         }
         self.config.save();
-        self.update_target();
+        self.reset_view();
     }
 
-    fn update_target(&self) {
+    fn update_target(&mut self) {
         if let Some(backend) = self.config.backends.get(self.config.active) {
             let mut target = self.target.lock().unwrap();
             target.backend = backend.clone();
-            target.poll_ms = self.config.poll_ms.max(200);
-            target.enabled = self.monitoring;
+            target.poll_ms = self.config.poll_ms;
+            target.probe_ms = self.config.probe_ms;
+            target.probe_tokens = self.config.probe_tokens;
+            target.enabled = self.monitoring && self.proxy.is_none();
+            drop(target);
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_target(&backend.url, &backend.api_key);
+            }
+        }
+        let port = self
+            .config
+            .backends
+            .get(self.config.active)
+            .and_then(|backend| backend.port());
+        self.sampler.set_backend_port(port);
+    }
+
+    fn toggle_proxy(&mut self) {
+        if let Some(mut proxy) = self.proxy.take() {
+            proxy.stop();
+            self.config.proxy.enabled = false;
+            self.config.save();
+            self.tracker.reset();
+            self.proxy_estimated = false;
+            self.proxy_last_event = 0;
+            self.source = SourceKind::Stats;
+            self.source_note = String::new();
+            self.status = Some(("proxy stopped".into(), Instant::now()));
+            self.update_target();
+            return;
+        }
+        match self.start_proxy() {
+            Ok(()) => {
+                let base = self
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| proxy.base_url())
+                    .unwrap_or_default();
+                self.status = Some((format!("proxy listening · base_url {base}"), Instant::now()));
+            }
+            Err(err) => {
+                self.config.proxy.enabled = false;
+                self.error = Some(err);
+            }
         }
     }
 
+    fn restart_proxy(&mut self) {
+        if let Some(mut old) = self.proxy.take() {
+            old.stop();
+        }
+        match self.start_proxy() {
+            Ok(()) => {
+                let base = self
+                    .proxy
+                    .as_ref()
+                    .map(|proxy| proxy.base_url())
+                    .unwrap_or_default();
+                self.status = Some((format!("proxy restarted · base_url {base}"), Instant::now()));
+            }
+            Err(err) => {
+                self.proxy = None;
+                self.config.proxy.enabled = false;
+                self.config.save();
+                self.error = Some(err);
+                self.update_target();
+            }
+        }
+    }
+
+    fn start_proxy(&mut self) -> Result<(), String> {
+        let backend = self
+            .config
+            .backends
+            .get(self.config.active)
+            .cloned()
+            .ok_or_else(|| "no backend configured".to_string())?;
+        let mut handle = ProxyHandle::spawn(
+            &self.config.proxy.listen,
+            &backend.url,
+            &backend.api_key,
+        )?;
+        handle.set_include_usage(self.config.proxy.include_usage);
+        let note = format!(
+            "proxy {} -> {} (client base_url {})",
+            handle.listen,
+            backend.url,
+            handle.base_url()
+        );
+        self.proxy = Some(handle);
+        self.proxy_last_event = 0;
+        self.proxy_estimated = false;
+        self.tracker.reset();
+        self.source = SourceKind::Proxy;
+        self.source_note = note;
+        self.config.proxy.enabled = true;
+        self.config.save();
+        self.update_target();
+        Ok(())
+    }
+
     fn export_csv(&mut self) {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let stamp = unix_now();
         let name = format!("ct2mon-{stamp}.csv");
         let path = std::env::var("HOME")
             .map(|home| format!("{home}/{name}"))
@@ -539,6 +1250,353 @@ impl App {
             Err(err) => self.status = Some((format!("export failed: {err}"), Instant::now())),
         }
     }
+}
+
+/// Background poller. It only performs HTTP calls and reports payloads; it also
+/// decides which endpoint family a backend supports and re-detects when that
+/// changes, so llama.cpp/vLLM work without the ct2 `/stats` endpoint.
+fn spawn_worker(target: Arc<Mutex<Target>>) -> mpsc::Receiver<Update> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut connection: Option<api::Connection> = None;
+        let mut identity = String::new();
+        let mut source: Option<Source> = None;
+        let mut service = api::ServiceKind::Unknown;
+        let mut model = String::new();
+        let mut last_probe = Instant::now() - Duration::from_secs(3600);
+        let mut probe_failures = 0u32;
+        let mut announce_model_hint = true;
+
+        loop {
+            let (backend, poll_ms, probe_ms, probe_tokens, enabled) = {
+                let guard = target.lock().unwrap();
+                (
+                    guard.backend.clone(),
+                    guard.poll_ms,
+                    guard.probe_ms,
+                    guard.probe_tokens,
+                    guard.enabled,
+                )
+            };
+            if !enabled {
+                thread::sleep(Duration::from_millis(poll_ms.max(200)));
+                continue;
+            }
+
+            let current = format!(
+                "{}|{}|{}|{}",
+                backend.url,
+                backend.mode.label(),
+                backend.api_key,
+                backend.model
+            );
+            if current != identity {
+                identity = current;
+                connection = None;
+                source = None;
+                model = backend.model.clone();
+                probe_failures = 0;
+                announce_model_hint = true;
+                last_probe = Instant::now() - Duration::from_secs(3600);
+            }
+
+            if connection.is_none() {
+                match api::Connection::new(&backend.url) {
+                    Ok(handle) => connection = Some(handle),
+                    Err(err) => {
+                        let _ = tx.send(Update::Error(err));
+                        thread::sleep(Duration::from_millis(poll_ms.max(200)));
+                        continue;
+                    }
+                }
+                let handle = connection.as_mut().unwrap();
+                let caps = api::detect_capabilities(handle, &backend, POLL_TIMEOUT_MS);
+                service = caps.service;
+                let capture_allowed = crate::capture::capture_available();
+                let models = api::list_models(handle, &backend, POLL_TIMEOUT_MS);
+                if model.is_empty() {
+                    model = pick_model(&models).unwrap_or_default();
+                }
+                if !models.is_empty() {
+                    let _ = tx.send(Update::Models(models));
+                }
+                let (chosen, note) = choose_source(backend.mode, caps, &model, capture_allowed);
+                source = Some(chosen);
+                let _ = tx.send(Update::Source {
+                    source: chosen.kind(),
+                    service: caps.service,
+                    note,
+                });
+            }
+
+            let handle = match connection.as_mut() {
+                Some(handle) => handle,
+                None => {
+                    thread::sleep(Duration::from_millis(poll_ms.max(200)));
+                    continue;
+                }
+            };
+
+            match source.unwrap_or(Source::Probe) {
+                Source::Stats => match api::fetch_stats(handle, &backend, POLL_TIMEOUT_MS) {
+                    Ok(snapshot) => {
+                        if tx.send(Update::Snapshot(snapshot)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        // The endpoint disappeared: re-detect next round.
+                        connection = None;
+                        source = None;
+                        if tx.send(Update::Error(err)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                },
+                Source::Metrics => match api::fetch_metrics(handle, &backend, POLL_TIMEOUT_MS) {
+                    Ok(Some(body)) => {
+                        if tx.send(Update::Metrics(body)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        connection = None;
+                        source = None;
+                        if tx
+                            .send(Update::Error("backend has no Prometheus metrics".to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        if tx.send(Update::Error(err)).is_err() {
+                            return;
+                        }
+                    }
+                },
+                Source::Slots => match api::fetch_slots(handle, &backend, POLL_TIMEOUT_MS) {
+                    Ok(body) => {
+                        if tx.send(Update::Slots(body)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        connection = None;
+                        source = None;
+                        if tx.send(Update::Error(err)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                },
+                Source::Capture => {
+                    // Packet capture runs in its own thread; the HTTP poller
+                    // stays out of the way so tokens are not counted twice.
+                    thread::sleep(Duration::from_millis(500));
+                }
+                Source::Unavailable => {
+                    // Nothing to read: keep the UI informed and re-detect slowly,
+                    // so a server that gains metrics is picked up automatically.
+                    if last_probe.elapsed() >= Duration::from_secs(10) {
+                        last_probe = Instant::now();
+                        connection = None;
+                        source = None;
+                    }
+                }
+                Source::Probe => {
+                    if model.is_empty() {
+                        if announce_model_hint {
+                            announce_model_hint = false;
+                            let _ = tx.send(Update::Source {
+                                source: SourceKind::ModelsOnly,
+                                service,
+                                note: metrics::missing_source_hint(),
+                            });
+                        }
+                    } else if last_probe.elapsed() >= Duration::from_millis(probe_ms) {
+                        last_probe = Instant::now();
+                        let timeout = (probe_ms * 3).clamp(15_000, 120_000);
+                        match api::probe_request(handle, &backend, &model, probe_tokens, timeout) {
+                            Ok(outcome) => {
+                                probe_failures = 0;
+                                if tx
+                                    .send(Update::Probe {
+                                        seconds: outcome.seconds,
+                                        prompt_tokens: outcome.prompt_tokens,
+                                        completion_tokens: outcome.completion_tokens,
+                                        route: outcome.route,
+                                        measured: outcome.usage_reported,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                probe_failures += 1;
+                                if probe_failures >= 2 {
+                                    // The server may have gained a usage export.
+                                    connection = None;
+                                    source = None;
+                                    probe_failures = 0;
+                                }
+                                if tx.send(Update::Error(err)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // /slots is polled faster than the other sources so the live
+            // counter moves between token cards.
+            let sleep = if source == Some(Source::Slots) {
+                SLOTS_POLL_MS
+            } else {
+                poll_ms.max(200)
+            };
+            thread::sleep(Duration::from_millis(sleep));
+        }
+    });
+    rx
+}
+
+/// Decide which endpoint family to read, honouring the configured mode.
+///
+/// Only `probe` ever issues generation requests: `auto` never spends money on a
+/// paid API without the user asking for it.
+fn choose_source(
+    mode: Mode,
+    caps: api::Capabilities,
+    model: &str,
+    capture_allowed: bool,
+) -> (Source, String) {
+    let auto = if caps.has_slots {
+        Source::Slots
+    } else if caps.has_metrics {
+        Source::Metrics
+    } else if caps.has_stats {
+        Source::Stats
+    } else if capture_allowed {
+        Source::Capture
+    } else {
+        Source::Unavailable
+    };
+
+    let (preferred, fallback) = match mode {
+        Mode::Auto => (auto, None),
+        Mode::Proxy => (
+            auto,
+            Some("proxy is not running: using auto detection instead"),
+        ),
+        Mode::Slots => {
+            if caps.has_slots {
+                (Source::Slots, None)
+            } else {
+                (auto, Some("backend has no GET /slots: using auto detection instead"))
+            }
+        }
+        Mode::Metrics => {
+            if caps.has_metrics {
+                (Source::Metrics, None)
+            } else {
+                (auto, Some("GET /metrics missing: using auto detection instead"))
+            }
+        }
+        Mode::Capture => {
+            if capture_allowed {
+                (Source::Capture, None)
+            } else {
+                (
+                    auto,
+                    Some("packet capture unavailable (needs root or CAP_NET_RAW): using auto detection"),
+                )
+            }
+        }
+        Mode::Stats => {
+            if caps.has_stats {
+                (Source::Stats, None)
+            } else {
+                (auto, Some("GET /stats missing: using auto detection instead"))
+            }
+        }
+        Mode::Probe => (Source::Probe, None),
+    };
+    let note = describe_source(preferred, fallback, caps, model);
+    (preferred, note)
+}
+
+fn describe_source(
+    source: Source,
+    fallback: Option<&str>,
+    caps: api::Capabilities,
+    model: &str,
+) -> String {
+    let base = match source {
+        Source::Slots => "live token counts from llama.cpp GET /slots".to_string(),
+        Source::Stats => "token rates from GET /stats buckets".to_string(),
+        Source::Metrics => "token rates from GET /metrics counters (credited after a request)".to_string(),
+        Source::Capture => "token counts reconstructed from captured HTTP SSE traffic".to_string(),
+        Source::Probe => {
+            if model.is_empty() {
+                "probe needs a model name (Settings: M)".to_string()
+            } else if caps.has_stats || caps.has_metrics {
+                format!("measuring speed with probe requests, model \"{model}\"")
+            } else {
+                format!("no usage export: probing \"{model}\"")
+            }
+        }
+        Source::Unavailable => metrics::missing_source_hint(),
+    };
+    match fallback {
+        Some(note) => format!("{base} ({note})"),
+        None => base,
+    }
+}
+
+fn precision_for(source: SourceKind, _service: api::ServiceKind) -> metrics::Precision {
+    match source {
+        SourceKind::Proxy | SourceKind::Slots | SourceKind::Capture => metrics::Precision::Live,
+        SourceKind::Stats | SourceKind::StatsDelta => metrics::Precision::OneSecond,
+        SourceKind::Prometheus | SourceKind::Probe => metrics::Precision::AfterRequest,
+        SourceKind::ModelsOnly => metrics::Precision::None,
+    }
+}
+
+/// Prefer a generative model over embedding models reported by `/v1/models`.
+fn pick_model(models: &[String]) -> Option<String> {
+    models
+        .iter()
+        .find(|name| !name.to_ascii_lowercase().contains("embed"))
+        .cloned()
+        .or_else(|| models.first().cloned())
+}
+
+fn percentile(values: &[f64], q: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let index = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn trim<T>(queue: &mut VecDeque<T>, limit: usize) {
+    while queue.len() > limit {
+        queue.pop_back();
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn compare_proc(a: &ProcInfo, b: &ProcInfo, key: SortKey) -> Ordering {

@@ -1,7 +1,10 @@
 mod api;
 mod app;
+mod capture;
 mod config;
+mod metrics;
 mod proc;
+mod proxy;
 mod system;
 mod ui;
 
@@ -62,9 +65,26 @@ fn print_help() {
     println!("  e           export the last 60 samples to ~/ct2mon-<ts>.csv");
     println!("  q           quit");
     println!();
+    println!("Settings page keys:");
+    println!("  up/down     select a backend, Enter activates it");
+    println!("  a / d       add / delete a backend");
+    println!("  u / k / n   edit URL / API key / name");
+    println!("  p           polling interval in ms (200-10000)");
+    println!("  m           cycle the rate source: auto -> stats -> metrics -> probe");
+    println!("  M           model name used by the speed probe");
+    println!("  o           probe interval in ms (2000-120000)");
+    println!("  x           start/stop the built-in reverse proxy");
+    println!("  X           proxy listen address (host:port)");
+    println!();
     println!("Token monitoring:");
     println!("  Open Settings (4), set the backend URL and API key.");
-    println!("  The backend must expose GET /stats with the ct2 statistics schema.");
+    println!("  Any OpenAI-compatible server works. ct2mon reads, in order of preference:");
+    println!("    1. GET /stats   ct2 statistics schema with per-second buckets");
+    println!("    2. GET /metrics Prometheus counters (llama.cpp, vLLM, SGLang, TGI, ...)");
+    println!("       rates are computed by differencing successive scrapes");
+    println!("    3. probe        small POST /v1/chat/completions requests, only when mode is probe");
+    println!("    4. proxy        point the client base_url at the built-in reverse proxy;");
+    println!("                    works with any OpenAI-compatible server, no metrics required");
     println!();
     println!("Dashboard panels (config.json -> dashboard.panels):");
     println!("  memory network disk cpu gpu top");

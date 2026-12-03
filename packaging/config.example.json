@@ -1,13 +1,24 @@
 {
   "backends": [
     {
-      "name": "local",
+      "name": "ct2",
       "url": "http://127.0.0.1:8085",
-      "api_key": ""
+      "api_key": "",
+      "mode": "auto",
+      "model": ""
+    },
+    {
+      "name": "llama.cpp",
+      "url": "http://127.0.0.1:8080",
+      "api_key": "",
+      "mode": "auto",
+      "model": ""
     }
   ],
   "active": 0,
   "poll_ms": 1000,
+  "probe_ms": 10000,
+  "probe_tokens": 64,
   "dashboard": {
     "panels": [
       "memory",
@@ -18,5 +29,10 @@
       "top"
     ],
     "max_columns": 3
+  },
+  "proxy": {
+    "enabled": false,
+    "listen": "127.0.0.1:8090",
+    "include_usage": false
   }
 }

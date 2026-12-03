@@ -7,6 +7,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 
 use crate::app::{App, Field, InputState, SortKey, Tab};
+use crate::metrics::SourceKind;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::vertical([
@@ -52,7 +53,33 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(backend.url.clone(), Style::default().fg(Color::Cyan)),
         Span::raw("  "),
         state,
+        Span::raw("  "),
+        Span::styled(
+            format!(
+                "{} · {} ({}) · {}",
+                backend.mode.label(),
+                app.source.label(),
+                app.precision.label(),
+                app.service.label()
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
     ];
+    if let Some(model) = app
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.model.clone())
+        .or_else(|| {
+            if backend.model.is_empty() {
+                None
+            } else {
+                Some(backend.model.clone())
+            }
+        })
+    {
+        line.push(Span::raw("  "));
+        line.push(Span::styled(model, Style::default().fg(Color::DarkGray)));
+    }
     if let Some(err) = &app.error {
         line.push(Span::raw("  "));
         line.push(Span::styled(
@@ -117,9 +144,41 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         0.0
     };
 
-    draw_card(frame, cards[0], "Input rate", &format!("{:.1}", app.in_tps), "tok/s (5s avg)", Color::Cyan);
-    draw_card(frame, cards[1], "Output rate", &format!("{:.1}", app.out_tps), "tok/s (5s avg)", Color::Green);
-    draw_card(frame, cards[2], "Concurrency", &format!("{in_flight}"), "in-flight", Color::Magenta);
+    let window = rate_window_label(app);
+    // Precision is always shown so a non-live source is never presented as if
+    // it were. `est.` marks token counts that are estimates, not measured.
+    let precision = app.precision.label();
+    let estimate = if app.proxy_estimated || app.source == SourceKind::Capture {
+        " · est."
+    } else {
+        ""
+    };
+    draw_card(
+        frame,
+        cards[0],
+        "Input rate",
+        &format!("{:.1}", app.in_tps),
+        &format!("tok/s · {window} · {precision}{estimate}"),
+        Color::Cyan,
+    );
+    draw_card(
+        frame,
+        cards[1],
+        "Output rate",
+        &format!("{:.1}", app.out_tps),
+        &format!("tok/s · {window} · {precision}{estimate}"),
+        Color::Green,
+    );
+    let queued = app
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.queued)
+        .filter(|value| *value > 0);
+    let concurrency = match queued {
+        Some(waiting) => format!("{in_flight} run · {waiting} queued"),
+        None => "in-flight".to_string(),
+    };
+    draw_card(frame, cards[2], "Concurrency", &format!("{in_flight}"), &concurrency, Color::Magenta);
     draw_card(
         frame,
         cards[3],
@@ -155,16 +214,26 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         output_data.push(0);
     }
 
+    let engine_in = app.engine_in_tps.map(|value| format!(" · prefill {:.0}", value)).unwrap_or_default();
+    let engine_out = app.engine_out_tps.map(|value| format!(" · decode {:.0}", value)).unwrap_or_default();
+    let cached = app.cached_tps.map(|value| format!(" · cached {:.0}", value)).unwrap_or_default();
+
     frame.render_widget(
         Sparkline::default()
-            .block(Block::bordered().title(" Input tok/s (last 60s) "))
+            .block(
+                Block::bordered().title(format!(" Input tok/s (last 60s){engine_in} ")),
+            )
             .data(&input_data)
             .style(Style::default().fg(Color::Cyan)),
         charts[0],
     );
     frame.render_widget(
         Sparkline::default()
-            .block(Block::bordered().title(" Output tok/s (last 60s) "))
+            .block(
+                Block::bordered().title(format!(
+                    " Output tok/s (last 60s){engine_out}{cached} "
+                )),
+            )
             .data(&output_data)
             .style(Style::default().fg(Color::Green)),
         charts[1],
@@ -273,32 +342,56 @@ fn draw_card(frame: &mut Frame, area: Rect, title: &str, value: &str, unit: &str
     );
 }
 
+fn rate_window_label(app: &App) -> String {
+    if app.rate_window > 0.0 {
+        format!("{:.0}s window", app.rate_window)
+    } else {
+        "no samples".to_string()
+    }
+}
+
 fn draw_requests(frame: &mut Frame, app: &App, area: Rect) {
     let header = Row::new(vec!["Time", "Endpoint", "Route", "In", "Out", "Latency", "Status"])
         .style(Style::default().add_modifier(Modifier::BOLD));
     let mut rows: Vec<Row> = Vec::new();
-    if let Some(snapshot) = &app.snapshot {
-        for item in snapshot.recent.iter().take(40) {
-            let status_style = if item.status >= 400 {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default().fg(Color::Green)
-            };
-            rows.push(Row::new(vec![
-                Cell::from(fmt_clock(item.ts)),
-                Cell::from(item.endpoint.clone()),
-                Cell::from(item.route.clone()),
-                Cell::from(item.input_tokens.to_string()),
-                Cell::from(item.output_tokens.to_string()),
-                Cell::from(format!("{:.0}", item.duration_ms)),
-                Cell::from(Span::styled(item.status.to_string(), status_style)),
-            ]));
-        }
+    for item in app.activity.iter().take(40) {
+        let status_style = if item.status >= 400 {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default().fg(Color::Green)
+        };
+        let aggregate = item.endpoint == "aggregate";
+        rows.push(Row::new(vec![
+            Cell::from(fmt_clock(item.ts)),
+            Cell::from(item.endpoint.clone()),
+            Cell::from(item.route.clone()),
+            Cell::from(item.input_tokens.to_string()),
+            Cell::from(item.output_tokens.to_string()),
+            Cell::from(format!("{:.0}", item.duration_ms)),
+            Cell::from(Span::styled(
+                if aggregate { "Σ".to_string() } else { item.status.to_string() },
+                status_style,
+            )),
+        ]));
     }
     if rows.is_empty() {
+        let note = match app.source {
+            SourceKind::Stats => "No requests recorded yet",
+            SourceKind::Prometheus => {
+                "This server exports totals only: rows are token deltas between polls (Σ)"
+            }
+            SourceKind::StatsDelta => "This /stats endpoint has no request log: rows are total deltas",
+            SourceKind::Probe => "Waiting for the next speed probe (Settings: o to change cadence)",
+            SourceKind::Proxy => {
+                "Proxy running: point the client base_url at the proxy (Settings: X to change listen)"
+            }
+            SourceKind::Slots => "No generation on any slot yet (live counter)",
+            SourceKind::Capture => "Capturing plaintext HTTP to this port only; send a chat request",
+            SourceKind::ModelsOnly => "Server exports no usage: set a model (Settings: M) and probe mode (m)",
+        };
         rows.push(Row::new(vec![
             Cell::from("-"),
-            Cell::from("No requests"),
+            Cell::from(note),
             Cell::from(""),
             Cell::from(""),
             Cell::from(""),
@@ -308,17 +401,18 @@ fn draw_requests(frame: &mut Frame, app: &App, area: Rect) {
     }
     let widths = [
         Constraint::Length(9),
-        Constraint::Length(24),
-        Constraint::Length(10),
+        Constraint::Length(30),
+        Constraint::Length(14),
         Constraint::Length(6),
         Constraint::Length(6),
         Constraint::Length(8),
         Constraint::Length(6),
     ];
+    let title = format!(" Token activity · {} ", app.source.label());
     let table = Table::new(rows, widths)
         .header(header)
         .column_spacing(1)
-        .block(Block::bordered().title(" Recent requests (last 100 kept by server) "));
+        .block(Block::bordered().title(title));
     frame.render_widget(table, area);
 }
 
@@ -340,10 +434,7 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
             .temp_c
             .map(|v| format!("{v:.0}°C"))
             .unwrap_or_else(|| "-".into());
-        let power = gpu
-            .power_w
-            .map(|v| format!("{v:.0}W"))
-            .unwrap_or_else(|| "-".into());
+        let power = fmt_gpu_power(gpu);
         gpu_lines.push(Line::from(format!(
             "GPU{}  {busy}  VRAM {vram}  {temp}  {power}",
             gpu.index
@@ -692,10 +783,7 @@ fn panel_gpu(app: &App) -> Vec<Line<'static>> {
                 .temp_c
                 .map(|v| format!("{v:.0}C"))
                 .unwrap_or_else(|| "-".into());
-            let power = gpu
-                .power_w
-                .map(|v| format!("{v:.0}W"))
-                .unwrap_or_else(|| "-".into());
+            let power = fmt_gpu_power(gpu);
             lines.push(Line::from(format!(
                 "GPU{index}  {busy}  {vram}  {temp}  {power}"
             )));
@@ -737,8 +825,8 @@ fn panel_top(app: &App) -> Vec<Line<'static>> {
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
-    let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(8)]).split(area);
-    let header = Row::new(vec!["", "Name", "Address", "API Key"])
+    let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(13)]).split(area);
+    let header = Row::new(vec!["", "Name", "Address", "API Key", "Source"])
         .style(Style::default().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = app
         .config
@@ -752,11 +840,22 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 Style::default()
             };
+            let source = if index == app.config.active {
+                format!(
+                    "{} ({}, {})",
+                    backend.mode.label(),
+                    app.source.label(),
+                    app.precision.label()
+                )
+            } else {
+                backend.mode.label().to_string()
+            };
             Row::new(vec![
                 Cell::from(active),
                 Cell::from(backend.name.clone()),
                 Cell::from(backend.url.clone()),
                 Cell::from(mask_key(&backend.api_key)),
+                Cell::from(source),
             ])
             .style(style)
         })
@@ -766,6 +865,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(14),
         Constraint::Min(24),
         Constraint::Length(18),
+        Constraint::Length(28),
     ];
     let table = Table::new(rows, widths)
         .header(header)
@@ -773,17 +873,80 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         .block(Block::bordered().title(" Backends "));
     frame.render_widget(table, parts[0]);
 
-    let help = vec![
+    let mut help = vec![
         Line::from("↑/↓ select   Enter activate   a add   d delete"),
         Line::from("u URL   k Key   n Name   p poll interval (ms)"),
+        Line::from("m source: auto/proxy/slots/metrics/capture/stats/probe   M model"),
+        Line::from("  auto picks the most precise: proxy > slots > metrics > stats > capture"),
         Line::from("s pause/resume   e export CSV   q quit"),
+        Line::from("x proxy on/off   X proxy listen address"),
         Line::from("dashboard: memory network disk cpu gpu top"),
         Line::from("dashboard: edit panels / max_columns in config"),
+        Line::from(Span::styled(
+            format!(
+                " {} · poll {} ms · probe every {} ms ({} tokens)",
+                if app.source_note.is_empty() {
+                    app.source.label().to_string()
+                } else {
+                    app.source_note.clone()
+                },
+                app.config.poll_ms,
+                app.config.probe_ms,
+                app.config.probe_tokens
+            ),
+            Style::default().fg(Color::Cyan),
+        )),
         Line::from(Span::styled(
             " Config: ~/.config/ct2mon/config.json",
             Style::default().fg(Color::DarkGray),
         )),
     ];
+    let active_url = app
+        .config
+        .backends
+        .get(app.config.active)
+        .map(|backend| backend.url.clone())
+        .unwrap_or_default();
+    let (proxy_line, proxy_color) = match app.proxy.as_ref() {
+        Some(proxy) => (
+            format!(
+                "proxy ON {} -> {} · {} · client base_url {}",
+                proxy.listen,
+                active_url,
+                if app.config.proxy.include_usage {
+                    "exact streaming usage"
+                } else {
+                    "estimated streaming usage"
+                },
+                proxy.base_url()
+            ),
+            Color::Green,
+        ),
+        None => (
+            format!(
+                "proxy OFF · listen {} (x start, X change)",
+                app.config.proxy.listen
+            ),
+            Color::DarkGray,
+        ),
+    };
+    help.push(Line::from(Span::styled(proxy_line, Style::default().fg(proxy_color))));
+    if app.engine_in_tps.is_some() || app.engine_out_tps.is_some() {
+        let engine_in = app
+            .engine_in_tps
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_else(|| "-".into());
+        let engine_out = app
+            .engine_out_tps
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_else(|| "-".into());
+        help.push(Line::from(Span::styled(
+            format!(
+                " engine busy-time rate: in {engine_in} tok/s · out {engine_out} tok/s"
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     frame.render_widget(
         Paragraph::new(Text::from(help)).block(Block::bordered().title(" Keys ")),
         parts[1],
@@ -798,7 +961,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     };
     let hint = match app.tab {
         Tab::System => "s sort  r reverse  / filter  ↑↓ scroll",
-        Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p",
+        Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p/m/M/o  x proxy  X listen",
         _ => "Tab switch  1-4 pages  e export CSV",
     };
     let line = Line::from(vec![
@@ -815,7 +978,10 @@ fn draw_input(frame: &mut Frame, input: &InputState) {
         Field::Url => " Edit URL ",
         Field::Key => " Edit API Key ",
         Field::Name => " Edit name ",
+        Field::Model => " Model for speed probes (blank = first model from /v1/models) ",
         Field::Poll => " Poll interval (ms, 200-10000) ",
+        Field::Probe => " Probe interval (ms, 2000-120000) ",
+        Field::ProxyListen => " Proxy listen address (host:port, e.g. 127.0.0.1:8090) ",
         Field::Filter => " Filter processes (empty = all) ",
     };
     let text = Text::from(vec![
@@ -855,6 +1021,14 @@ fn fmt_mb(mb: u64) -> String {
         format!("{:.1} GiB", mb as f64 / 1024.0)
     } else {
         format!("{mb} MiB")
+    }
+}
+
+fn fmt_gpu_power(gpu: &crate::system::GpuInfo) -> String {
+    match gpu.power_w {
+        Some(value) if gpu.power_is_average => format!("{value:.1}W avg"),
+        Some(value) => format!("{value:.1}W"),
+        None => "-".into(),
     }
 }
 
@@ -908,6 +1082,8 @@ impl DefaultBackend for Option<crate::config::Backend> {
             name: "none".into(),
             url: "-".into(),
             api_key: String::new(),
+            mode: crate::config::Mode::Auto,
+            model: String::new(),
         })
     }
 }
