@@ -29,6 +29,12 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}"
 # Remove the legacy .tar.gz artifact so dist/ only holds the supported formats.
 rm -f "${OUT_DIR}"/ct2mon-*-linux-x86_64.tar.gz
 
+# Drop artifacts of other versions: dist/ must contain exactly the packages of
+# ${VERSION}, otherwise an upload would ship stale binaries.
+find "${OUT_DIR}" -maxdepth 1 -type f \
+    \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
+    ! -name "${APPIMAGE_NAME}" ! -name "${DEB_NAME}" ! -name "${RPM_NAME}" -delete
+
 echo "==> Building ct2mon ${VERSION}"
 cargo build --release --manifest-path "${PROJECT_DIR}/Cargo.toml"
 
