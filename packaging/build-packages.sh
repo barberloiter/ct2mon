@@ -52,7 +52,26 @@ build_appimage() {
     install -m 755 "${STAGE_DIR}/ct2mon-launch" "${APP_DIR}/ct2mon-launch"
     install -m 644 "${STAGE_DIR}/ct2mon.desktop" "${APP_DIR}/ct2mon.desktop"
     install -m 644 "${STAGE_DIR}/ct2mon.svg" "${APP_DIR}/ct2mon.svg"
-    ln -sf ct2mon.svg "${APP_DIR}/.DirIcon"
+    # appimagetool requires a raster .DirIcon: an SVG one is reported as an
+    # error and will be refused in a future release. Render a PNG from the
+    # scalable icon when a converter is available. The output file must carry a
+    # .png name, otherwise converters guess the format from .DirIcon and just
+    # copy the SVG.
+    if command -v rsvg-convert >/dev/null 2>&1; then
+        rsvg-convert -w 256 -h 256 -o "${APP_DIR}/ct2mon.png" "${STAGE_DIR}/ct2mon.svg"
+    elif command -v convert >/dev/null 2>&1; then
+        convert -background none -density 96 -resize 256x256 \
+            "${STAGE_DIR}/ct2mon.svg" "${APP_DIR}/ct2mon.png"
+    elif command -v inkscape >/dev/null 2>&1; then
+        inkscape -w 256 -h 256 -o "${APP_DIR}/ct2mon.png" "${STAGE_DIR}/ct2mon.svg"
+    else
+        echo "no SVG rasteriser found; AppImage .DirIcon will stay an SVG" >&2
+    fi
+    if [ -f "${APP_DIR}/ct2mon.png" ]; then
+        cp "${APP_DIR}/ct2mon.png" "${APP_DIR}/.DirIcon"
+    else
+        cp "${STAGE_DIR}/ct2mon.svg" "${APP_DIR}/.DirIcon"
+    fi
 
     install -m 755 "${STAGE_DIR}/ct2mon" "${APP_DIR}/usr/bin/ct2mon"
     install -m 755 "${STAGE_DIR}/ct2mon-launch" "${APP_DIR}/usr/bin/ct2mon-launch"
@@ -75,10 +94,29 @@ EOF
     chmod 755 "${APP_DIR}/AppRun"
 
     local tool=""
+    local cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/ct2mon-build-tools"
+    # appimagetool downloads its runtime payload from a GitHub release on every
+    # run, which fails whenever that CDN is unreachable. A cached runtime is
+    # passed with --runtime-file instead, so packaging stays reproducible.
+    local runtime_args=()
+    local runtime="${cache_dir}/runtime-x86_64"
+    if [ ! -f "${runtime}" ]; then
+        mkdir -p "${cache_dir}"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fL --retry 3 -o "${runtime}" \
+                "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64" \
+                || rm -f "${runtime}"
+        fi
+    fi
+    if [ -f "${runtime}" ]; then
+        runtime_args=(--runtime-file "${runtime}")
+    else
+        echo "no type2 runtime available; appimagetool will try to download it" >&2
+    fi
+
     if command -v appimagetool >/dev/null 2>&1; then
         tool="$(command -v appimagetool)"
     else
-        local cache_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/ct2mon-build-tools"
         local cached="${cache_dir}/appimagetool-x86_64.AppImage"
         if [ ! -x "${cached}" ]; then
             echo "==> appimagetool not found; downloading it to ${cached}" >&2
@@ -100,8 +138,8 @@ EOF
     fi
 
     echo "==> Creating ${APPIMAGE_NAME}"
-    ARCH="${APPIMAGE_ARCH}" "${tool}" --no-appstream "${APP_DIR}" \
-        "${OUT_DIR}/${APPIMAGE_NAME}"
+    ARCH="${APPIMAGE_ARCH}" "${tool}" --no-appstream "${runtime_args[@]}" \
+        "${APP_DIR}" "${OUT_DIR}/${APPIMAGE_NAME}"
     chmod 755 "${OUT_DIR}/${APPIMAGE_NAME}"
 }
 
@@ -211,7 +249,9 @@ Packager:       ct2mon <noreply@localhost>
 %description
 ct2mon is a low-overhead TUI that shows CPU, memory, swap, disk, network and
 GPU usage, plus translation token rates from a backend exposing GET /stats.
-Dashboard panels and layout are configured in ~/.config/ct2mon/config.json.
+Dashboard modules and their rows are configured in
+~/.config/ct2mon/config.json, or selected on the command line
+(ct2mon cpu, ct2mon token, ...).
 
 %prep
 
