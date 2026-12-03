@@ -33,6 +33,9 @@ jobs:
       - name: Build AppImage, .deb and .rpm
         run: ./packaging/build-packages.sh
 
+      - name: Show artifacts
+        run: ls -l dist
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,7 +57,26 @@ jobs:
               chmod +x ct2mon-${VERSION}-x86_64.AppImage && ./ct2mon-${VERSION}-x86_64.AppImage
 
           SHA256SUMS-${TAG} lists the checksums of these assets."
-          ASSETS=(dist/*.deb dist/*.rpm dist/*.AppImage "dist/SHA256SUMS-${TAG}")
+          # Every artifact the packaging script can produce; a missing one (for
+          # example an AppImage tool that is unavailable) is skipped instead of
+          # failing the glob.
+          ASSETS=()
+          for candidate in \
+              "dist/ct2mon_${VERSION}_amd64.deb" \
+              "dist/ct2mon-${VERSION}-1.x86_64.rpm" \
+              "dist/ct2mon-${VERSION}-x86_64.AppImage" \
+              "dist/SHA256SUMS-${TAG}"; do
+              if [ -f "${candidate}" ]; then
+                  ASSETS+=("${candidate}")
+              else
+                  echo "missing artifact, skipped: ${candidate}" >&2
+              fi
+          done
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+              echo "no artifacts to upload" >&2
+              exit 1
+          fi
+          echo "uploading: ${ASSETS[*]}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
               gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
