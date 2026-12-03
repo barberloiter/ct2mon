@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,8 +14,9 @@ use ratatui::Terminal;
 
 use crate::api::{self, Recent, Snapshot};
 use crate::capture::Sniffer;
-use crate::config::{Backend, Config, Mode};
+use crate::config::{config_path, Backend, Config, Mode};
 use crate::metrics::{self, RateTracker, SourceKind};
+use crate::module::{self, ModuleSpec};
 use crate::proc::{ProcInfo, ProcSampler};
 use crate::proxy::ProxyHandle;
 use crate::system::{SystemSampler, SystemStats};
@@ -175,6 +177,9 @@ const SLOTS_POLL_MS: u64 = 250;
 
 pub struct App {
     pub config: Config,
+    /// Dashboard module selection coming from the command line. `None` means
+    /// "use the config file"; `Esc` clears it at runtime.
+    pub dashboard_override: Option<Vec<&'static ModuleSpec>>,
     pub snapshot: Option<Snapshot>,
     pub error: Option<String>,
     pub samples: VecDeque<Sample>,
@@ -223,7 +228,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(dashboard_override: Option<Vec<&'static ModuleSpec>>) -> Self {
         let mut config = Config::load();
         if config.backends.is_empty() {
             config.backends = Config::default().backends;
@@ -281,6 +286,7 @@ impl App {
 
         Self {
             config,
+            dashboard_override,
             snapshot: None,
             error: startup_error,
             samples: VecDeque::new(),
@@ -748,6 +754,44 @@ impl App {
         }
     }
 
+    /// Modules currently shown on the Dashboard. CLI selectors override the
+    /// config for this run; they are never written back to disk.
+    pub fn dashboard_modules(&self) -> Vec<&'static ModuleSpec> {
+        match &self.dashboard_override {
+            Some(modules) => modules.clone(),
+            None => module::modules_from_ids(&self.config.dashboard.module_ids()),
+        }
+    }
+
+    /// Dashboard rows to draw. A `dashboard.rows` layout in the config is used
+    /// verbatim; otherwise the flat module list is grouped into the usual
+    /// graph/token/text rows.
+    pub fn dashboard_rows(&self) -> Vec<module::ModuleRow> {
+        match &self.dashboard_override {
+            Some(modules) => {
+                module::rows_from_sections(modules, self.config.dashboard.max_columns)
+            }
+            None => match self.config.dashboard.row_ids() {
+                Some(rows) => module::rows_from_config(&rows),
+                None => module::rows_from_sections(
+                    &self.dashboard_modules(),
+                    self.config.dashboard.max_columns,
+                ),
+            },
+        }
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        self.dashboard_override.is_some()
+    }
+
+    fn clear_dashboard_filter(&mut self) {
+        if self.dashboard_override.take().is_some() {
+            self.tab = Tab::Dashboard;
+            self.status = Some(("full dashboard restored".into(), Instant::now()));
+        }
+    }
+
     pub fn filtered_sorted(&self) -> Vec<&ProcInfo> {
         let needle = self.filter.trim().to_lowercase();
         let mut items: Vec<&ProcInfo> = self
@@ -774,6 +818,17 @@ impl App {
         if self.input.is_some() {
             self.handle_input(key);
             return false;
+        }
+        if self.dashboard_override.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.clear_dashboard_filter();
+                    return false;
+                }
+                KeyCode::Tab | KeyCode::BackTab => return false,
+                KeyCode::Char(c) if c.is_ascii_digit() => return false,
+                _ => {}
+            }
         }
         if self.tab == Tab::System {
             match key.code {
@@ -904,6 +959,7 @@ impl App {
             KeyCode::Char('M') => self.open_input(Field::Model),
             KeyCode::Char('x') => self.toggle_proxy(),
             KeyCode::Char('X') => self.open_input(Field::ProxyListen),
+            KeyCode::Char('c') => self.open_config_file(),
             KeyCode::Enter => {
                 if self.tab == Tab::Settings {
                     self.config.active = self.selected.min(self.config.backends.len() - 1);
@@ -965,6 +1021,53 @@ impl App {
             Field::Filter => self.filter.clone(),
         };
         self.input = Some(InputState { field, buffer });
+    }
+
+    /// Open the config file in the user's editor and re-read it afterwards.
+    ///
+    /// Tries `$VISUAL`, then `$EDITOR`, then `xdg-open`. When the editor exits
+    /// successfully the config is loaded again from disk, so external edits
+    /// (backends, dashboard modules, the embedded usage text) are picked up
+    /// without restarting ct2mon.
+    fn open_config_file(&mut self) {
+        let path = config_path();
+        // Make sure the file exists so the editor has something to open.
+        if !path.exists() {
+            self.config.save();
+        }
+        let editor = std::env::var("VISUAL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| std::env::var("EDITOR").ok().filter(|value| !value.trim().is_empty()));
+        let result = match editor {
+            Some(editor) => {
+                let args: Vec<&str> = editor.split_whitespace().collect();
+                let mut cmd = Command::new(args[0]);
+                for arg in &args[1..] {
+                    cmd.arg(*arg);
+                }
+                cmd.arg(&path).status()
+            }
+            None => Command::new("xdg-open").arg(&path).status(),
+        };
+        match result {
+            Ok(status) if status.success() => {
+                let reloaded = Config::load();
+                self.config = reloaded;
+                self.selected = self
+                    .selected
+                    .min(self.config.backends.len().saturating_sub(1));
+                self.reset_view();
+                self.status =
+                    Some((format!("config reloaded: {}", path.display()), Instant::now()));
+            }
+            _ => {
+                self.status = Some((
+                    format!("cannot open editor; config at {}", path.display()),
+                    Instant::now(),
+                ));
+            }
+        }
     }
 
     fn handle_input(&mut self, key: KeyEvent) {

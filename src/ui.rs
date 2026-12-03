@@ -8,25 +8,40 @@ use ratatui::Frame;
 
 use crate::app::{App, Field, InputState, SortKey, Tab};
 use crate::metrics::SourceKind;
+use crate::module::{self, ModuleSpec, Section};
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Min(10),
-        Constraint::Length(3),
-    ])
-    .split(frame.area());
+    let chunks = if app.is_filtered() {
+        Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(3),
+        ])
+        .split(frame.area())
+    } else {
+        Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(3),
+        ])
+        .split(frame.area())
+    };
 
     draw_header(frame, app, chunks[0]);
-    draw_tabs(frame, app, chunks[1]);
+    let (body, footer) = if app.is_filtered() {
+        (chunks[1], chunks[2])
+    } else {
+        draw_tabs(frame, app, chunks[1]);
+        (chunks[2], chunks[3])
+    };
     match app.tab {
-        Tab::Dashboard => draw_dashboard(frame, app, chunks[2]),
-        Tab::Requests => draw_requests(frame, app, chunks[2]),
-        Tab::System => draw_process(frame, app, chunks[2]),
-        Tab::Settings => draw_settings(frame, app, chunks[2]),
+        Tab::Dashboard => draw_dashboard(frame, app, body),
+        Tab::Requests => draw_requests(frame, app, body),
+        Tab::System => draw_process(frame, app, body),
+        Tab::Settings => draw_settings(frame, app, body),
     }
-    draw_footer(frame, app, chunks[3]);
+    draw_footer(frame, app, footer);
 
     if let Some(input) = &app.input {
         draw_input(frame, input);
@@ -115,23 +130,184 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Length(4),
-        Constraint::Length(6),
-        Constraint::Min(10),
-    ])
-    .split(area);
+    let rows = app.dashboard_rows();
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No modules selected.\n\
+                 Set dashboard.rows (one list per screen row) or dashboard.modules\n\
+                 in the config file, or run `ct2mon --list-modules`.",
+            )
+            .block(Block::bordered().title(" Dashboard ")),
+            area,
+        );
+        return;
+    }
 
-    draw_gauges(frame, app, rows[0]);
+    // A height of 0 means the row does not fit on this screen: it still gets a
+    // zero-height area, which keeps the remaining rows aligned.
+    let heights = module::row_heights(&rows, area.height);
+    let constraints: Vec<Constraint> = heights
+        .iter()
+        .map(|&height| Constraint::Length(height))
+        .collect();
+    let areas = Layout::vertical(constraints).split(area);
+    for (row, cell) in rows.iter().zip(areas.iter()) {
+        draw_row(frame, app, row, *cell);
+    }
+}
 
+/// Draw one dashboard row: its modules sit side by side in the configured
+/// order and share the row height. A row with a single module uses the whole
+/// area, which is what `ct2mon cpu graph` and a one-row layout rely on.
+fn draw_row(frame: &mut Frame, app: &App, row: &module::ModuleRow, area: Rect) {
+    if row.modules.len() == 1 {
+        draw_module(frame, app, row.modules[0], area);
+        return;
+    }
+    let weights: Vec<u32> = row
+        .modules
+        .iter()
+        .map(|module| cell_weight(module.section))
+        .collect();
+    let total: u32 = weights.iter().sum();
+    let constraints: Vec<Constraint> = weights
+        .iter()
+        .map(|&weight| Constraint::Ratio(weight, total))
+        .collect();
+    let cells = Layout::horizontal(constraints).split(area);
+    for (cell, module) in cells.iter().zip(row.modules.iter()) {
+        draw_module(frame, app, module, *cell);
+    }
+}
+
+/// Relative width of a module inside a row. Token modules hold four cards or
+/// two charts, so they need more room than a gauge or a text panel.
+fn cell_weight(section: Section) -> u32 {
+    match section {
+        Section::TokenCards | Section::TokenCharts => 2,
+        Section::Graph | Section::Text => 1,
+    }
+}
+
+fn draw_module(frame: &mut Frame, app: &App, module: &'static ModuleSpec, area: Rect) {
+    match module.section {
+        Section::Graph => draw_graph_module(frame, app, module, area),
+        Section::TokenCards => draw_token_cards(frame, app, area),
+        Section::TokenCharts => draw_token_charts(frame, app, area),
+        Section::Text => draw_text_module(frame, app, module, area),
+    }
+}
+
+fn draw_graph_module(frame: &mut Frame, app: &App, module: &'static ModuleSpec, area: Rect) {
+    let sys = &app.system;
+    match module.id {
+        "memory-graph" => {
+            let ratio = ratio(sys.mem_used_mb, sys.mem_total_mb);
+            let label = format!(
+                "{:.1} / {:.1} GiB  {:.0}%",
+                sys.mem_used_mb as f64 / 1024.0,
+                sys.mem_total_mb as f64 / 1024.0,
+                ratio * 100.0
+            );
+            draw_gauge(frame, area, module.title, ratio, label, Color::Cyan);
+        }
+        "swap-graph" => {
+            let ratio = ratio(sys.swap_used_mb, sys.swap_total_mb);
+            let label = format!(
+                "{:.1} / {:.1} GiB  {:.0}%",
+                sys.swap_used_mb as f64 / 1024.0,
+                sys.swap_total_mb as f64 / 1024.0,
+                ratio * 100.0
+            );
+            draw_gauge(frame, area, module.title, ratio, label, Color::Yellow);
+        }
+        "disk-graph" => {
+            let ratio = ratio(sys.sys_used_mb, sys.sys_total_mb);
+            let label = format!(
+                "{:.1} / {:.1} GiB  {:.0}%",
+                sys.sys_used_mb as f64 / 1024.0,
+                sys.sys_total_mb as f64 / 1024.0,
+                ratio * 100.0
+            );
+            draw_gauge(frame, area, module.title, ratio, label, Color::Blue);
+        }
+        "cpu-graph" => {
+            let ratio = (sys.cpu_pct / 100.0).clamp(0.0, 1.0);
+            let label = format!(
+                "{:.1}%   load {:.2}/{:.2}",
+                sys.cpu_pct, sys.load1, sys.load5
+            );
+            draw_gauge(frame, area, module.title, ratio, label, Color::Green);
+        }
+        "gpu0-graph" | "gpu1-graph" | "gpu2-graph" => {
+            let index = match module.id {
+                "gpu0-graph" => 0,
+                "gpu1-graph" => 1,
+                _ => 2,
+            };
+            let color = match index {
+                0 => Color::Magenta,
+                1 => Color::LightMagenta,
+                _ => Color::LightRed,
+            };
+            match sys.gpus.iter().find(|gpu| gpu.index == index) {
+                Some(gpu) => {
+                    let ratio = (gpu.busy_pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+                    let label = match gpu.busy_pct {
+                        Some(value) => format!("{value:.1}%"),
+                        None => "no busy counter".to_string(),
+                    };
+                    draw_gauge(frame, area, module.title, ratio, label, color);
+                }
+                None => draw_gauge(
+                    frame,
+                    area,
+                    module.title,
+                    0.0,
+                    "not detected".to_string(),
+                    color,
+                ),
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ratio(used: u64, total: u64) -> f64 {
+    if total > 0 {
+        (used as f64 / total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn draw_gauge(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    ratio: f64,
+    label: String,
+    color: Color,
+) {
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(format!(" {title} ")))
+            .gauge_style(Style::default().fg(color))
+            .ratio(ratio)
+            .label(label),
+        area,
+    );
+}
+
+fn draw_token_cards(frame: &mut Frame, app: &App, area: Rect) {
     let cards = Layout::horizontal([
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
         Constraint::Ratio(1, 4),
     ])
-    .split(rows[1]);
+    .split(area);
 
     let p50 = app.snapshot.as_ref().map(|s| s.latency_p50_ms).unwrap_or(0.0);
     let p95 = app.snapshot.as_ref().map(|s| s.latency_p95_ms).unwrap_or(0.0);
@@ -178,7 +354,14 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         Some(waiting) => format!("{in_flight} run · {waiting} queued"),
         None => "in-flight".to_string(),
     };
-    draw_card(frame, cards[2], "Concurrency", &format!("{in_flight}"), &concurrency, Color::Magenta);
+    draw_card(
+        frame,
+        cards[2],
+        "Concurrency",
+        &format!("{in_flight}"),
+        &concurrency,
+        Color::Magenta,
+    );
     draw_card(
         frame,
         cards[3],
@@ -187,9 +370,16 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         &format!("ms · err {errors} ({err_rate:.1}%)"),
         Color::Yellow,
     );
+}
 
-    let charts = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-        .split(rows[2]);
+fn draw_token_charts(frame: &mut Frame, app: &App, area: Rect) {
+    // Two sparklines side by side, unless the row is too narrow for that:
+    // then they stack inside the cell.
+    let charts = if area.width >= 56 {
+        Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).split(area)
+    };
     let take = app.samples.len().min(60);
     let mut input_data: Vec<u64> = app
         .samples
@@ -214,115 +404,34 @@ fn draw_dashboard(frame: &mut Frame, app: &App, area: Rect) {
         output_data.push(0);
     }
 
-    let engine_in = app.engine_in_tps.map(|value| format!(" · prefill {:.0}", value)).unwrap_or_default();
-    let engine_out = app.engine_out_tps.map(|value| format!(" · decode {:.0}", value)).unwrap_or_default();
-    let cached = app.cached_tps.map(|value| format!(" · cached {:.0}", value)).unwrap_or_default();
+    let engine_in = app
+        .engine_in_tps
+        .map(|value| format!(" · prefill {:.0}", value))
+        .unwrap_or_default();
+    let engine_out = app
+        .engine_out_tps
+        .map(|value| format!(" · decode {:.0}", value))
+        .unwrap_or_default();
+    let cached = app
+        .cached_tps
+        .map(|value| format!(" · cached {:.0}", value))
+        .unwrap_or_default();
 
     frame.render_widget(
         Sparkline::default()
-            .block(
-                Block::bordered().title(format!(" Input tok/s (last 60s){engine_in} ")),
-            )
+            .block(Block::bordered().title(format!(" Input tok/s (last 60s){engine_in} ")))
             .data(&input_data)
             .style(Style::default().fg(Color::Cyan)),
         charts[0],
     );
     frame.render_widget(
         Sparkline::default()
-            .block(
-                Block::bordered().title(format!(
-                    " Output tok/s (last 60s){engine_out}{cached} "
-                )),
-            )
+            .block(Block::bordered().title(format!(
+                " Output tok/s (last 60s){engine_out}{cached} "
+            )))
             .data(&output_data)
             .style(Style::default().fg(Color::Green)),
         charts[1],
-    );
-
-    draw_system(frame, app, rows[3]);
-}
-
-fn draw_gauges(frame: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::horizontal([
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-    ])
-    .split(area);
-    let sys = &app.system;
-
-    let mem_ratio = if sys.mem_total_mb > 0 {
-        (sys.mem_used_mb as f64 / sys.mem_total_mb as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let swap_ratio = if sys.swap_total_mb > 0 {
-        (sys.swap_used_mb as f64 / sys.swap_total_mb as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let disk_ratio = if sys.sys_total_mb > 0 {
-        (sys.sys_used_mb as f64 / sys.sys_total_mb as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let cpu_ratio = (sys.cpu_pct / 100.0).clamp(0.0, 1.0);
-
-    let mem_label = format!(
-        "{:.1} / {:.1} GiB  {:.0}%",
-        sys.mem_used_mb as f64 / 1024.0,
-        sys.mem_total_mb as f64 / 1024.0,
-        mem_ratio * 100.0
-    );
-    let swap_label = format!(
-        "{:.1} / {:.1} GiB  {:.0}%",
-        sys.swap_used_mb as f64 / 1024.0,
-        sys.swap_total_mb as f64 / 1024.0,
-        swap_ratio * 100.0
-    );
-    let disk_label = format!(
-        "{:.1} / {:.1} GiB  {:.0}%",
-        sys.sys_used_mb as f64 / 1024.0,
-        sys.sys_total_mb as f64 / 1024.0,
-        disk_ratio * 100.0
-    );
-    let cpu_label = format!(
-        "{:.1}%   load {:.2}/{:.2}",
-        sys.cpu_pct, sys.load1, sys.load5
-    );
-
-    frame.render_widget(
-        Gauge::default()
-            .block(Block::bordered().title(" Memory "))
-            .gauge_style(Style::default().fg(Color::Cyan))
-            .ratio(mem_ratio)
-            .label(mem_label),
-        cols[0],
-    );
-    frame.render_widget(
-        Gauge::default()
-            .block(Block::bordered().title(" Swap "))
-            .gauge_style(Style::default().fg(Color::Yellow))
-            .ratio(swap_ratio)
-            .label(swap_label),
-        cols[1],
-    );
-    frame.render_widget(
-        Gauge::default()
-            .block(Block::bordered().title(" Disk (system) "))
-            .gauge_style(Style::default().fg(Color::Blue))
-            .ratio(disk_ratio)
-            .label(disk_label),
-        cols[2],
-    );
-    frame.render_widget(
-        Gauge::default()
-            .block(Block::bordered().title(" CPU "))
-            .gauge_style(Style::default().fg(Color::Green))
-            .ratio(cpu_ratio)
-            .label(cpu_label),
-        cols[3],
     );
 }
 
@@ -584,93 +693,24 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(table, parts[1]);
 }
 
-#[derive(Clone, Copy)]
-enum PanelKind {
-    Memory,
-    Network,
-    Disk,
-    Cpu,
-    Gpu,
-    Top,
-}
-
-impl PanelKind {
-    fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "memory" => Some(Self::Memory),
-            "network" => Some(Self::Network),
-            "disk" => Some(Self::Disk),
-            "cpu" => Some(Self::Cpu),
-            "gpu" => Some(Self::Gpu),
-            "top" => Some(Self::Top),
-            _ => None,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Memory => "Memory",
-            Self::Network => "Network",
-            Self::Disk => "Disk",
-            Self::Cpu => "CPU",
-            Self::Gpu => "GPU",
-            Self::Top => "Top processes",
-        }
-    }
-}
-
-fn draw_system(frame: &mut Frame, app: &App, area: Rect) {
-    let panels: Vec<PanelKind> = app
-        .config
-        .dashboard
-        .panels
-        .iter()
-        .filter_map(|id| PanelKind::from_id(id))
-        .collect();
-    if panels.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No dashboard panels configured.\nEdit ~/.config/ct2mon/config.json")
-                .block(Block::bordered().title(" Dashboard ")),
-            area,
-        );
-        return;
-    }
-
-    let max_columns = app.config.dashboard.max_columns.clamp(1, 6);
-    let columns = panels.len().min(max_columns).max(1);
-    let row_count = panels.len().div_ceil(columns);
-    let row_constraints: Vec<Constraint> = (0..row_count)
-        .map(|_| Constraint::Ratio(1, row_count as u32))
-        .collect();
-    let rows = Layout::vertical(row_constraints).split(area);
-    let mut index = 0;
-    for (row_index, row_area) in rows.iter().enumerate() {
-        let remaining = panels.len() - index;
-        let remaining_rows = row_count - row_index;
-        let count = remaining.div_ceil(remaining_rows);
-        let widths: Vec<Constraint> = (0..count)
-            .map(|_| Constraint::Ratio(1, count as u32))
-            .collect();
-        let cells = Layout::horizontal(widths).split(*row_area);
-        for (cell_index, kind) in panels[index..index + count].iter().enumerate() {
-            draw_panel(frame, app, *kind, cells[cell_index]);
-        }
-        index += count;
-    }
-}
-
-fn draw_panel(frame: &mut Frame, app: &App, kind: PanelKind, area: Rect) {
-    let lines = match kind {
-        PanelKind::Memory => panel_memory(app),
-        PanelKind::Network => panel_network(app),
-        PanelKind::Disk => panel_disk(app),
-        PanelKind::Cpu => panel_cpu(app),
-        PanelKind::Gpu => panel_gpu(app),
-        PanelKind::Top => panel_top(app),
+fn draw_text_module(
+    frame: &mut Frame,
+    app: &App,
+    module: &'static ModuleSpec,
+    area: Rect,
+) {
+    let lines = match module.id {
+        "memory-txt" => panel_memory(app),
+        "network-txt" => panel_network(app),
+        "disk-txt" => panel_disk(app),
+        "cpu-txt" => panel_cpu(app),
+        "gpu-txt" => panel_gpu(app, area.height.saturating_sub(2) as usize),
+        "top-txt" => panel_top(app),
+        _ => vec![Line::from("Unknown module")],
     };
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .block(Block::bordered().title(format!(" {} ", kind.title()))),
+            .block(Block::bordered().title(format!(" {} ", module.title))),
         area,
     );
 }
@@ -770,28 +810,79 @@ fn panel_cpu(app: &App) -> Vec<Line<'static>> {
     ]
 }
 
-fn panel_gpu(app: &App) -> Vec<Line<'static>> {
+fn panel_gpu(app: &App, height: usize) -> Vec<Line<'static>> {
     let sys = &app.system;
+    let gpus: Vec<&crate::system::GpuInfo> = (0..3)
+        .filter_map(|index| sys.gpus.iter().find(|gpu| gpu.index == index))
+        .collect();
+    if gpus.is_empty() {
+        return vec![Line::from("No GPU detected")];
+    }
+
+    // Use the roomy per-metric block when it fits, otherwise compact to two
+    // lines per GPU so the default dashboard grid does not cut off values.
+    let verbose = height >= gpus.len() * 3;
+    let compact = height >= gpus.len() * 2;
     let mut lines = Vec::new();
-    for index in 0..3 {
-        if let Some(gpu) = sys.gpus.iter().find(|g| g.index == index) {
-            let busy = gpu
-                .busy_pct
-                .map(|v| format!("{v:.0}%"))
-                .unwrap_or_else(|| "-".into());
-            let vram = match (gpu.vram_used_mb, gpu.vram_total_mb) {
-                (Some(used), Some(total)) => format!("{used}/{total}M"),
-                _ => "-".into(),
-            };
-            let temp = gpu
-                .temp_c
-                .map(|v| format!("{v:.0}C"))
-                .unwrap_or_else(|| "-".into());
-            let power = fmt_gpu_power(gpu);
+    for gpu in &gpus {
+        let busy = gpu
+            .busy_pct
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "-".into());
+        let vram = match (gpu.vram_used_mb, gpu.vram_total_mb) {
+            (Some(used), Some(total)) => format!("{used}/{total}M"),
+            _ => "-".into(),
+        };
+        let power = fmt_gpu_power(gpu);
+
+        if verbose {
             lines.push(Line::from(format!(
-                "GPU{index}  {busy}  {vram}  {temp}  {power}"
+                "GPU{}  {busy}  {vram}",
+                gpu.index
+            )));
+            lines.push(Line::from(format!(
+                "  PPT {power}  Temp {}  mem {}",
+                fmt_temp(gpu.temp_c),
+                fmt_temp(gpu.mem_temp_c)
+            )));
+            lines.push(Line::from(format!(
+                "  Freq {}  Mem freq {}  Fan 1 {}",
+                fmt_freq(gpu.freq_mhz),
+                fmt_freq(gpu.mem_freq_mhz),
+                fmt_fan(gpu.fan_rpm)
+            )));
+        } else if compact {
+            lines.push(Line::from(format!(
+                "GPU{}  {busy}  {vram}  PPT {power}",
+                gpu.index
+            )));
+            lines.push(Line::from(format!(
+                "  Temp {}  mem {}  Freq {}  Mem {}  Fan {}",
+                fmt_temp(gpu.temp_c),
+                fmt_temp(gpu.mem_temp_c),
+                fmt_freq(gpu.freq_mhz),
+                fmt_freq(gpu.mem_freq_mhz),
+                fmt_fan(gpu.fan_rpm)
             )));
         } else {
+            lines.push(Line::from(format!(
+                "GPU{}  {busy}  {vram}  PPT {power}  Temp {}  mem {}  Freq {}  Mem {}  Fan {}",
+                gpu.index,
+                fmt_temp(gpu.temp_c),
+                fmt_temp(gpu.mem_temp_c),
+                fmt_freq(gpu.freq_mhz),
+                fmt_freq(gpu.mem_freq_mhz),
+                fmt_fan(gpu.fan_rpm)
+            )));
+        }
+    }
+
+    // Mention missing card indices when there is spare room.
+    for index in 0..3 {
+        if lines.len() >= height {
+            break;
+        }
+        if !sys.gpus.iter().any(|gpu| gpu.index == index) {
             lines.push(Line::from(format!("GPU{index}  not detected")));
         }
     }
@@ -829,7 +920,7 @@ fn panel_top(app: &App) -> Vec<Line<'static>> {
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
-    let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(13)]).split(area);
+    let parts = Layout::vertical([Constraint::Min(8), Constraint::Length(17)]).split(area);
     let header = Row::new(vec!["", "Name", "Address", "API Key", "Source"])
         .style(Style::default().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = app
@@ -884,8 +975,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  auto picks the most precise: slots > metrics > stats > capture"),
         Line::from("s pause/resume   e export CSV   q quit"),
         Line::from("x proxy on/off   X proxy listen address"),
-        Line::from("dashboard: memory network disk cpu gpu top"),
-        Line::from("dashboard: edit panels / max_columns in config"),
+        Line::from("c open config file in $VISUAL/$EDITOR (re-read on close)"),
+        Line::from("dashboard layout: config.json -> dashboard.rows (one list per screen row)"),
+        Line::from("or dashboard.modules, which derives the rows automatically"),
+        Line::from("modules: memory/swap/disk/cpu/gpu graphs, token cards/history, *-txt panels"),
         Line::from(Span::styled(
             format!(
                 " {} · poll {} ms · probe every {} ms ({} tokens)",
@@ -901,7 +994,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Cyan),
         )),
         Line::from(Span::styled(
-            " Config: ~/.config/ct2mon/config.json",
+            format!(" Config: {}  (c opens it)", crate::config::config_path().display()),
             Style::default().fg(Color::DarkGray),
         )),
     ];
@@ -963,10 +1056,14 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "monitoring: off (s start)"
     };
-    let hint = match app.tab {
-        Tab::System => "s sort  r reverse  / filter  ↑↓ scroll",
-        Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p/m/M/o  x proxy  X listen",
-        _ => "Tab switch  1-4 pages  e export CSV",
+    let hint = if app.is_filtered() {
+        "Esc full dashboard  s pause  e export CSV"
+    } else {
+        match app.tab {
+            Tab::System => "s sort  r reverse  / filter  ↑↓ scroll",
+            Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p/m/M/o  x proxy  X listen  c config",
+            _ => "Tab switch  1-4 pages  e export CSV",
+        }
     };
     let line = Line::from(vec![
         Span::styled(" q quit ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
@@ -1034,6 +1131,24 @@ fn fmt_gpu_power(gpu: &crate::system::GpuInfo) -> String {
         Some(value) => format!("{value:.1}W"),
         None => "-".into(),
     }
+}
+
+fn fmt_temp(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.1} °C"))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn fmt_freq(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} MHz"))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn fmt_fan(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.0} RPM"))
+        .unwrap_or_else(|| "-".into())
 }
 
 fn fmt_rate(bps: f64) -> String {

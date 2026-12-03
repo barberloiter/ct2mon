@@ -20,13 +20,22 @@
   "probe_ms": 10000,
   "probe_tokens": 64,
   "dashboard": {
-    "panels": [
-      "memory",
-      "network",
-      "disk",
-      "cpu",
-      "gpu",
-      "top"
+    "modules": [
+      "memory-graph",
+      "swap-graph",
+      "disk-graph",
+      "cpu-graph",
+      "gpu0-graph",
+      "gpu1-graph",
+      "gpu2-graph",
+      "token-txt",
+      "token-graph",
+      "memory-txt",
+      "network-txt",
+      "disk-txt",
+      "cpu-txt",
+      "gpu-txt",
+      "top-txt"
     ],
     "max_columns": 3
   },
@@ -34,5 +43,6 @@
     "enabled": false,
     "listen": "127.0.0.1:8090",
     "include_usage": false
-  }
+  },
+  "usage": "ct2mon configuration. Press c on the Settings page to open this file in\n$VISUAL/$EDITOR; changes are re-read when the editor closes.\n\nbackends[]  one entry per translation backend:\n  name        label shown in Settings (any text)\n  url         base URL, e.g. http://127.0.0.1:8085\n  api_key     API key sent as Authorization (may be empty)\n  mode        rate source: auto | proxy | slots | metrics | capture | stats | probe\n              auto picks the most precise available: slots > metrics > stats > capture\n  model       model name used by the speed probe (\"\" = first model from /v1/models)\n\nactive          index into backends[] of the backend currently in use\npoll_ms         UI refresh interval in ms (200-10000)\nprobe_ms        interval between speed probes in ms (2000-120000)\nprobe_tokens    tokens generated per probe (16-512)\n\ndashboard.modules  ordered list of modules to show, top to bottom:\n  graphs  memory-graph swap-graph disk-graph cpu-graph gpu0-graph gpu1-graph gpu2-graph\n  token   token-txt (rate cards)  token-graph (history)\n  text    memory-txt network-txt disk-txt cpu-txt gpu-txt top-txt\n  unknown ids are ignored; an empty list hides every module.\ndashboard.max_columns  columns for the text grid (1-6)\n\ndashboard.rows  optional custom layout: one entry per screen row, and inside\n  each entry the modules placed side by side, left to right. It overrides\n  dashboard.modules entirely. Example (3 rows):\n    \"rows\": [\n      [ \"cpu-graph\", \"gpu0-graph\", \"memory-txt\" ],\n      [ \"token-txt\" ],\n      [ \"disk-txt\", \"network-txt\", \"top-txt\" ]\n    ]\n  Rows keep their natural height (graphs 5, token cards 4, token history 6,\n  text panels 8+ lines) and the leftover screen height goes to the rows that\n  contain text panels. A module may only appear in one row.\n  Without dashboard.rows the rows are derived automatically: graphs first,\n  then the token modules, then the text grid.\n\nproxy  built-in reverse proxy for servers that export no usage:\n  enabled        true/false\n  listen         host:port the proxy listens on, e.g. 127.0.0.1:8090\n  include_usage  add stream_options.include_usage for exact streaming counts\n\nSee `ct2mon --help` for CLI selectors (ct2mon cpu, ct2mon token, ...).\n"
 }

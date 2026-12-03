@@ -143,8 +143,9 @@ Maintainer: ct2mon <noreply@localhost>
 Description: terminal monitor for Linux hardware and token throughput
  ct2mon is a low-overhead TUI that shows CPU, memory, swap, disk,
  network and GPU usage, plus translation token rates from a backend
- exposing GET /stats. Dashboard panels and layout are configured in
- ~/.config/ct2mon/config.json.
+ exposing GET /stats. Dashboard modules and layout are configured in
+ ~/.config/ct2mon/config.json, or selected on the command line
+ (ct2mon cpu, ct2mon token, ...).
 EOF
 
     cat > "${DEB_ROOT}/DEBIAN/postinst" <<'EOF'

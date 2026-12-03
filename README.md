@@ -13,12 +13,19 @@ built-in reverse proxy that counts the `usage` of real traffic (see
 
 ## Features
 
-- **Dashboard** — CPU, memory, swap and root filesystem gauges; input/output token
-  rates (live per-token progress from llama.cpp's `GET /slots`, otherwise
-  differenced from server counters and exponentially smoothed); prefill,
-  decode and cache-hit rates; in-flight and queued requests; p50/p95 latency and
-  error counts; sparklines for the last 60 seconds; and a configurable panel grid
-  with `memory`, `network`, `disk`, `cpu`, `gpu` and `top` panels.
+- **Dashboard** — modular view made of independently selectable graph and text
+  modules. The default layout shows CPU, memory, swap and root filesystem
+  gauges, input/output token rates (live per-token progress from llama.cpp's
+  `GET /slots`, otherwise differenced from server counters and exponentially
+  smoothed), prefill, decode and cache-hit rates, in-flight and queued requests,
+  p50/p95 latency and error counts, sparklines for the last 60 seconds, and
+  text panels for `memory`, `network`, `disk`, `cpu`, `gpu` and `top`.
+  The GPU panel reports usage, VRAM, PPT power, edge/memory temperature,
+  core/memory clocks and fan RPM; `gpu0-graph`, `gpu1-graph` and `gpu2-graph`
+  show their usage as gauges.
+  Modules are chosen in `config.json`, and `dashboard.rows` decides which of them
+  sit on the first, second, third, ... screen row. They can also be selected
+  directly on the command line.
 - **Requests** — recent requests reported by the backend: time, endpoint, route,
   input/output tokens, latency and HTTP status. When a server exposes no request
   log, aggregate rows built from counter deltas (or from probe requests) are shown.
@@ -87,8 +94,23 @@ emulator, a desktop entry and an icon, then creates a default
 ## Usage
 
 ```sh
-ct2mon
+ct2mon                       # full dashboard from the config
+ct2mon cpu                   # CPU graph + CPU text
+ct2mon cpu txt               # only the CPU text module
+ct2mon cpu graph             # only the CPU graph module
+ct2mon token                 # token rate cards + token history
+ct2mon memory network        # every module of both families
+ct2mon txt                   # every text module
+ct2mon graph                 # every graph module
+ct2mon --list-modules        # list all module ids
 ```
+
+If the binary is installed or symlinked as `mon`, the same commands work as
+`mon`, `mon cpu`, `mon cpu txt`, and so on.
+
+CLI selectors are a temporary override for that run and are never written back
+to the config. Unknown selectors exit with status 2 before the TUI starts.
+`Esc` inside a CLI-selected view restores the full dashboard.
 
 | Key | Action |
 | --- | --- |
@@ -120,6 +142,7 @@ On the **Settings** page:
 | `o` | Edit the probe interval in milliseconds (2000–120000) |
 | `x` | Start/stop the built-in reverse proxy |
 | `X` | Edit the proxy listen address (default `127.0.0.1:8090`) |
+| `c` | Open the config file in `$VISUAL`/`$EDITOR` (falls back to `xdg-open`); the config is re-read when the editor closes |
 
 `ct2mon --help` and `ct2mon --version` are also available.
 
@@ -158,7 +181,23 @@ Example:
   "probe_ms": 10000,
   "probe_tokens": 64,
   "dashboard": {
-    "panels": ["memory", "network", "disk", "cpu", "gpu", "top"],
+    "modules": [
+      "memory-graph",
+      "swap-graph",
+      "disk-graph",
+      "cpu-graph",
+      "gpu0-graph",
+      "gpu1-graph",
+      "gpu2-graph",
+      "token-txt",
+      "token-graph",
+      "memory-txt",
+      "network-txt",
+      "disk-txt",
+      "cpu-txt",
+      "gpu-txt",
+      "top-txt"
+    ],
     "max_columns": 3
   },
   "proxy": {
@@ -178,11 +217,53 @@ Example:
 | `poll_ms` | Polling interval in milliseconds. Values below 200 are clamped to 200; the Settings page limits input to 200–10000. |
 | `probe_ms` | Interval between probe requests, clamped to 2000–120000. Only used in `probe` mode. |
 | `probe_tokens` | Tokens each probe request generates, clamped to 16–512. |
-| `dashboard.panels` | Ordered list of dashboard panels. Supported ids: `memory`, `network`, `disk`, `cpu`, `gpu`, `top`. Unknown ids are ignored. |
-| `dashboard.max_columns` | Maximum number of columns for the panel grid (clamped to 1–6). |
+| `dashboard.modules` | Ordered list of dashboard modules. Graph ids: `memory-graph`, `swap-graph`, `disk-graph`, `cpu-graph`, `gpu0-graph`, `gpu1-graph`, `gpu2-graph`; token ids: `token-txt`, `token-graph`; text ids: `memory-txt`, `network-txt`, `disk-txt`, `cpu-txt`, `gpu-txt`, `top-txt`. Unknown ids are ignored. An explicit empty list hides every module. Ignored when `dashboard.rows` is present. |
+| `dashboard.rows` | Custom layout: one array per screen row, and inside it the module ids that sit side by side in that row, left to right. See [Dashboard rows](#dashboard-rows). |
+| `dashboard.panels` | Legacy text-panel list (`memory`, `network`, `disk`, `cpu`, `gpu`, `top`). Only read when `dashboard.modules` is absent; the graph and token sections are kept and the panels are migrated to the matching `*-txt` modules, then removed on the next save. |
+| `dashboard.max_columns` | Maximum number of columns for the automatically derived text-module grid (clamped to 1–6). Only used when `dashboard.rows` is absent. |
 | `proxy.enabled` | Start the built-in reverse proxy on launch. Can also be toggled at runtime with `x`. |
 | `proxy.listen` | Proxy listen address (default `127.0.0.1:8090`). Clients use `http://<listen>/v1` as their `base_url`. |
 | `proxy.include_usage` | Add `stream_options.include_usage=true` to streaming completion requests so the final SSE chunk carries exact `usage`. Default `false` because a few strict servers reject unknown fields. |
+| `usage` | Free-form English usage notes kept inside the config file so it documents itself. Press `c` on the Settings page to open the file and read (or edit) this text; it is preserved on save. |
+
+### Dashboard rows
+
+`dashboard.rows` decides exactly which modules sit on the first row, the second
+row, the third row and so on. Each inner array is one horizontal row; the
+modules inside it share the row width in the order written:
+
+```json
+"dashboard": {
+  "rows": [
+    ["cpu-graph", "gpu0-graph", "memory-txt"],
+    ["token-txt"],
+    ["token-graph"],
+    ["disk-txt", "network-txt", "top-txt"]
+  ]
+}
+```
+
+Rules:
+
+- `rows` replaces `dashboard.modules` completely. When it is present the flat
+  list (and the legacy `panels` list) is dropped on the next save.
+- A module may only appear once across all rows; the first occurrence wins and
+  later duplicates are ignored. Unknown ids are ignored too, and a row whose ids
+  are all invalid disappears. An explicit `"rows": []` hides every module.
+- Any module kind can share a row with any other: a graph next to a text panel,
+  the token cards next to a gauge, and so on. A row is as tall as the tallest
+  module in it (graph 5 rows, token cards 4, token history 6, text panels 8).
+- Leftover screen height goes to the rows that contain text panels; if none can
+  grow, the space is spread evenly. On a very short terminal every row shrinks
+  proportionally but never vanishes.
+- Token modules get double width inside a row, because four rate cards or two
+  sparklines need more room than a gauge.
+- Without `dashboard.rows` the layout is derived from the flat module list:
+  graphs first, then `token-txt`, then `token-graph`, then the text grid in
+  `dashboard.max_columns` columns.
+
+Press `c` on the Settings page to open the config file; the usage text inside it
+lists every module id and the same row rules.
 
 When no config file exists, the default `api_key` is taken from the
 `TRANSLATE_API_KEY` environment variable if it is set. `https://` backends are
