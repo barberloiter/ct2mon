@@ -881,7 +881,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("↑/↓ select   Enter activate   a add   d delete"),
         Line::from("u URL   k Key   n Name   p poll interval (ms)"),
         Line::from("m source: auto/proxy/slots/metrics/capture/stats/probe   M model"),
-        Line::from("  auto picks the most precise: proxy > slots > metrics > stats > capture"),
+        Line::from("  auto picks the most precise: slots > metrics > stats > capture"),
         Line::from("s pause/resume   e export CSV   q quit"),
         Line::from("x proxy on/off   X proxy listen address"),
         Line::from("dashboard: memory network disk cpu gpu top"),
