@@ -1,0 +1,63 @@
+name: release
+
+# Pushing a version tag (0.12, v0.12, ...) builds the packages and attaches
+# them to a GitHub Release. GITHUB_TOKEN is the temporary token GitHub hands
+# the workflow itself, so no personal token is involved.
+on:
+  push:
+    tags:
+      - "[0-9]*"
+      - "v[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install packaging tools
+        run: |
+          set -euo pipefail
+          # rpm: rpmbuild. librsvg2-bin: renders the AppImage .DirIcon PNG.
+          sudo apt-get update
+          sudo apt-get install -y rpm librsvg2-bin
+
+      - name: Test
+        run: cargo test
+
+      - name: Build AppImage, .deb and .rpm
+        run: ./packaging/build-packages.sh
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          cp dist/SHA256SUMS "dist/SHA256SUMS-${TAG}"
+          NOTES="Terminal monitor for Linux hardware and translation token throughput.
+
+          Dashboard modules are configurable per screen row: \`dashboard.rows\` in \`~/.config/ct2mon/config.json\`.
+          CLI selectors: \`ct2mon cpu\`, \`ct2mon token graph\`, ... (\`ct2mon --list-modules\` lists the ids).
+          Settings key \`c\` opens the config file in \`$VISUAL\`/\`$EDITOR\` and reloads it.
+          The GPU text module shows power, core and memory temperature, core/memory clocks and fan speed.
+
+          Install:
+              sudo dpkg -i ct2mon_${VERSION}_amd64.deb
+              sudo rpm -Uvh ct2mon-${VERSION}-1.x86_64.rpm
+              chmod +x ct2mon-${VERSION}-x86_64.AppImage && ./ct2mon-${VERSION}-x86_64.AppImage
+
+          SHA256SUMS-${TAG} lists the checksums of these assets."
+          ASSETS=(dist/*.deb dist/*.rpm dist/*.AppImage "dist/SHA256SUMS-${TAG}")
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+          else
+              gh release create "${TAG}" "${ASSETS[@]}" \
+                  --title "ct2mon ${VERSION}" --notes "${NOTES}"
+          fi

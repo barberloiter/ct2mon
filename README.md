@@ -65,31 +65,28 @@ Build the distributable artifacts with:
 
 This builds the release binary and produces, by default in `dist/`:
 
-- `ct2mon-<version>-linux-x86_64.tar.gz` — tarball containing the binary,
-  launcher, desktop entry, icon, example config and `install.sh`;
 - `ct2mon_<version>_amd64.deb` — Debian package (when `dpkg-deb` is available);
-- `SHA256SUMS` — checksums for the generated archives.
+- `ct2mon-<version>-1.x86_64.rpm` — RPM (when `rpmbuild` is available);
+- `ct2mon-<version>-x86_64.AppImage` — self-contained AppImage (when
+  `appimagetool` is available; the type2 runtime is cached under
+  `~/.cache/ct2mon-build-tools` so the build works offline);
+- `SHA256SUMS` — checksums for the generated files.
 
-Install from an extracted tarball:
+Pushing a version tag (`0.12`, `v0.12`, ...) also runs
+`.github/workflows/release.yml`, which builds these artifacts on GitHub and
+attaches them to a release named after the tag.
+
+Install the `.deb` package directly (`.deb`/`.rpm`/`.AppImage` can also be
+downloaded from a GitHub release):
 
 ```sh
-# install for the current user under ~/.local
-./install.sh
-
-# install system-wide under /usr/local (requires root)
-sudo ./install.sh --system
-
-# install under a custom prefix
-./install.sh --prefix /opt/ct2mon
-
-# remove installed files (the user config is kept)
-./install.sh --uninstall
+sudo dpkg -i ct2mon_<version>_amd64.deb     # Debian / Ubuntu
+sudo rpm -Uvh ct2mon-<version>-1.x86_64.rpm # Fedora / RHEL / openSUSE
+chmod +x ct2mon-<version>-x86_64.AppImage   # any distro
+./ct2mon-<version>-x86_64.AppImage
 ```
 
-The script installs the binary, a launcher script that opens a terminal
-emulator, a desktop entry and an icon, then creates a default
-`~/.config/ct2mon/config.json` if none exists. When installing system-wide, the
-`.deb` package can also be used directly.
+Or install from a checkout with `install.sh`:
 
 ## Usage
 
