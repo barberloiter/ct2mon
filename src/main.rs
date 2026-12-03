@@ -79,12 +79,14 @@ fn print_help() {
     println!("Token monitoring:");
     println!("  Open Settings (4), set the backend URL and API key.");
     println!("  Any OpenAI-compatible server works. ct2mon reads, in order of preference:");
-    println!("    1. GET /stats   ct2 statistics schema with per-second buckets");
+    println!("    1. GET /slots   llama.cpp live per-token progress (needs no --metrics)");
     println!("    2. GET /metrics Prometheus counters (llama.cpp, vLLM, SGLang, TGI, ...)");
     println!("       rates are computed by differencing successive scrapes");
-    println!("    3. probe        small POST /v1/chat/completions requests, only when mode is probe");
-    println!("    4. proxy        point the client base_url at the built-in reverse proxy;");
-    println!("                    works with any OpenAI-compatible server, no metrics required");
+    println!("    3. GET /stats   ct2 statistics schema with per-second buckets");
+    println!("    4. capture      reconstruct counts from plaintext HTTP SSE traffic (needs root)");
+    println!("    5. probe        small POST /v1/chat/completions requests, only when mode is probe");
+    println!("  A reverse proxy (x) counts usage of every request that passes through it,");
+    println!("  which works with servers that export nothing at all.");
     println!();
     println!("Dashboard panels (config.json -> dashboard.panels):");
     println!("  memory network disk cpu gpu top");

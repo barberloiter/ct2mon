@@ -4,15 +4,18 @@
 and translation token throughput on a single screen.
 
 Hardware data is read directly from `/proc` and `/sys`. Token throughput is read
-over HTTP from any OpenAI-compatible inference server: the translation backend's
-`/stats` endpoint, Prometheus `/metrics` counters (llama.cpp, vLLM, SGLang, TGI,
-TensorRT-LLM, Ollama, ...), small timed probe requests, or the built-in reverse
-proxy that counts the `usage` of real traffic (see [Backend API](#backend-api)).
+over HTTP from any OpenAI-compatible inference server: llama.cpp's `GET /slots`
+live per-token progress, Prometheus `/metrics` counters (llama.cpp, vLLM, SGLang,
+TGI, TensorRT-LLM, Ollama, ...), the translation backend's `/stats` endpoint,
+packet capture of plaintext SSE traffic, small timed probe requests, or the
+built-in reverse proxy that counts the `usage` of real traffic (see
+[Backend API](#backend-api)).
 
 ## Features
 
 - **Dashboard** — CPU, memory, swap and root filesystem gauges; input/output token
-  rates (differenced from server counters, exponentially smoothed); prefill,
+  rates (live per-token progress from llama.cpp's `GET /slots`, otherwise
+  differenced from server counters and exponentially smoothed); prefill,
   decode and cache-hit rates; in-flight and queued requests; p50/p95 latency and
   error counts; sparklines for the last 60 seconds; and a configurable panel grid
   with `memory`, `network`, `disk`, `cpu`, `gpu` and `top` panels.
@@ -112,7 +115,7 @@ On the **Settings** page:
 | `a` / `d` | Add / delete a backend |
 | `u` / `k` / `n` | Edit URL / API key / name |
 | `p` | Edit the polling interval in milliseconds (200–10000) |
-| `m` | Cycle the rate source mode: `auto` → `stats` → `metrics` → `probe` |
+| `m` | Cycle the rate source mode: `auto` → `proxy` → `slots` → `metrics` → `capture` → `stats` → `probe` |
 | `M` | Edit the model name used by the speed probe (blank = first model from `/v1/models`) |
 | `o` | Edit the probe interval in milliseconds (2000–120000) |
 | `x` | Start/stop the built-in reverse proxy |
@@ -169,7 +172,7 @@ Example:
 | Field | Description |
 | --- | --- |
 | `backends` | List of backends. Each entry has `name`, `url` (`http://` or `https://`) and `api_key` (sent as a Bearer token). |
-| `backends[].mode` | Rate source: `auto` (probe the backend and pick the best source), `stats` (`GET /stats`), `metrics` (Prometheus `GET /metrics`) or `probe` (measure with small generation requests). `stats`/`metrics` fall back to the other endpoint when the preferred one is missing. |
+| `backends[].mode` | Rate source: `auto` (probe the backend and pick the most precise source), `slots` (llama.cpp `GET /slots`), `metrics` (Prometheus `GET /metrics`), `capture` (plaintext packet capture, needs root), `stats` (`GET /stats`), `probe` (measure with small generation requests) or `proxy` (only meaningful while the proxy runs). A mode whose endpoint is missing falls back to `auto` and the header says so. |
 | `backends[].model` | Model name used by probe requests. Empty means the first id reported by `GET /v1/models`. |
 | `active` | Index of the active backend in `backends`. |
 | `poll_ms` | Polling interval in milliseconds. Values below 200 are clamped to 200; the Settings page limits input to 200–10000. |
@@ -192,16 +195,53 @@ On first use (and whenever the backend URL, key, mode or model changes) `ct2mon`
 probes the backend once to decide where token usage should come from:
 
 ```
-GET /stats?seconds=300      -> used when it answers with the ct2 JSON schema
-GET /metrics                -> used when it answers with Prometheus text
-GET /v1/models              -> used to find a model name for probe requests
+GET /slots                -> used when it answers with a JSON array (llama.cpp)
+GET /props                -> identifies llama.cpp, so useless probes are skipped
+GET /metrics              -> used when it answers with Prometheus text
+GET /stats?seconds=300    -> used when it answers with the ct2 JSON schema
+GET /v1/models            -> used to find a model name for probe requests
 ```
 
 Every request carries `Authorization: Bearer <api_key>` when an API key is set.
-`auto` mode prefers `/stats`, then `/metrics`, and never issues generation
+`auto` prefers `slots > metrics > stats > capture` and never issues generation
 requests, so a paid API is not charged without being asked.
 
-### 1. `GET /stats` (ct2 translation backend)
+### 1. `GET /slots` (llama.cpp, live per token)
+
+`/slots` is the preferred source for llama.cpp because it reports progress
+inside the request that currently occupies a slot, updated every poll (250 ms)
+without `--metrics`:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `id_task`, `is_processing` | Which request the slot holds, and whether it runs. |
+| `n_prompt_tokens` | Whole sequence length: prefix cache + prompt + tokens generated so far. |
+| `n_prompt_tokens_processed` | Prompt tokens computed so far, excluding the cache. |
+| `n_prompt_tokens_cache` | Prefix-cache hit for that request. |
+| `next_token[].n_decoded` | Accepted generated tokens. |
+| `next_token[].n_remain` | Remaining `max_tokens` budget, so `n_decoded + n_remain` is the request's `max_tokens`. |
+
+`ct2mon` counts input from `n_prompt_tokens_processed` (the cache is tracked
+separately, which matches `llamacpp:prompt_tokens_total`) and output from
+`n_decoded`. Those two counters are not enough on their own: the tokens between
+the last poll and completion, and the whole request when polling was too slow,
+are settled when the slot turns idle. A finished request keeps its final
+sequence length in `n_prompt_tokens` while the progress counters read zero, and
+`n_prompt_tokens + 1` equals the `usage.total_tokens` that same request reports
+(verified against llama.cpp with speculative decoding enabled). The recovered
+total is bounded by the request's `max_tokens`, so a partially observed prompt
+cannot inflate the count.
+
+The accounting is covered by unit tests that replay captured `/slots` poll
+sequences, and by the ignored live tests
+`live_slots_totals_match_server_usage` and
+`live_slots_rate_tracks_generation_in_real_time`:
+
+```sh
+CT2MON_UPSTREAM=http://127.0.0.1:8080 cargo test live_slots -- --ignored --nocapture --test-threads=1
+```
+
+### 2. `GET /stats` (ct2 translation backend)
 
 The response must be a JSON object with the following fields:
 
@@ -224,7 +264,7 @@ within the last 5 seconds, so the backend should emit reasonably recent buckets.
 When a `/stats` endpoint reports totals but no buckets, `ct2mon` differences the
 totals instead (shown as the `stats delta` source).
 
-### 2. `GET /metrics` (llama.cpp, vLLM, SGLang, TGI, TensorRT-LLM, Ollama)
+### 3. `GET /metrics` (llama.cpp, vLLM, SGLang, TGI, TensorRT-LLM, Ollama)
 
 Servers that export Prometheus metrics are monitored by differencing successive
 scrapes, which is the same computation Prometheus `rate()` performs:
@@ -259,9 +299,21 @@ Two rate definitions are reported, because they answer different questions:
 
 Since counters often advance in bursts (vLLM credits tokens when a request
 finishes), the wall-clock rates are smoothed with an exponential moving average,
-which is why the displayed value lags slightly behind a raw `rate()`.
+which is why the displayed value lags slightly behind a raw `rate()`. llama.cpp
+is one of those servers: its counters only advance when a request completes, and
+they exist at all when `llama-server` was started with `--metrics`. `/slots` is
+therefore preferred for llama.cpp.
 
-### 3. Probe mode (`mode: "probe"`)
+### 4. Packet capture (mode `capture`)
+
+When a server exports nothing, `ct2mon` can rebuild counts from the plaintext
+HTTP traffic to the backend port with an `AF_PACKET` raw socket: it parses
+request bodies and SSE chunks on the loopback interface. This needs root or
+`CAP_NET_RAW` and refuses `https://` backends up front, since encrypted payloads
+cannot be parsed; the dashboard marks the result `est.`. The proxy is the better
+choice in almost every case: it sees exact counts and needs no privileges.
+
+### 5. Probe mode (`mode: "probe"`)
 
 For servers that export no usage at all, `ct2mon` can measure speed itself: it
 POSTs a fixed short prompt to `/v1/chat/completions` (falling back to
@@ -269,7 +321,7 @@ POSTs a fixed short prompt to `/v1/chat/completions` (falling back to
 milliseconds, then divides the reported `usage` by the elapsed time. The probe
 never runs in `auto`, `stats` or `metrics` mode.
 
-### 4. Built-in proxy (key `x`, `proxy.enabled`)
+### 6. Built-in proxy (key `x`, `proxy.enabled`)
 
 This is the only source that works for every OpenAI-compatible API, including
 remote services that expose neither `/stats` nor `/metrics`. Start the proxy
@@ -311,9 +363,11 @@ rate remains live.
 
 ## Rate source columns
 
-The Settings table shows the source each backend is actually reading
-(`stats`, `metrics`, `stats delta`, `probe`, `proxy` or `models only`) next to
-the configured mode, and the header shows `mode · source · model`.
+The Settings table shows the source each backend is actually reading (`slots`,
+`metrics`, `stats`, `stats delta`, `capture`, `probe`, `proxy` or `models only`)
+next to the configured mode, and the header shows `mode · source · model`. The
+dashboard appends `(live)` to a source that reports progress inside a running
+request, and `est.` to counts that are estimates rather than measured.
 
 ## Building from source
 

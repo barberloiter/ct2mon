@@ -343,11 +343,15 @@ fn draw_card(frame: &mut Frame, area: Rect, title: &str, value: &str, unit: &str
 }
 
 fn rate_window_label(app: &App) -> String {
-    if app.rate_window > 0.0 {
-        format!("{:.0}s window", app.rate_window)
-    } else {
-        "no samples".to_string()
+    if app.rate_window <= 0.0 {
+        return "no samples".to_string();
     }
+    // `/slots` polls every 250 ms, which would read "0s window"; sub-second
+    // spans are spelled in milliseconds instead.
+    if app.rate_window < 1.0 {
+        return format!("{:.0}ms window", app.rate_window * 1000.0);
+    }
+    format!("{:.0}s window", app.rate_window)
 }
 
 fn draw_requests(frame: &mut Frame, app: &App, area: Rect) {

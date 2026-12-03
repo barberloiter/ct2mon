@@ -210,6 +210,218 @@ pub struct Rates {
     pub reported: bool,
 }
 
+/// Token counts one llama.cpp `/slots` poll advanced, plus the running totals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotCounts {
+    pub input_delta: u64,
+    pub output_delta: u64,
+    pub cached_delta: u64,
+    pub request_delta: u64,
+    pub in_flight: u64,
+    pub input_total: u64,
+    pub output_total: u64,
+    pub cached_total: u64,
+    pub request_total: u64,
+}
+
+/// Progress of one slot as seen by the previous `/slots` poll.
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotProgress {
+    task: u64,
+    processing: bool,
+    /// Prompt tokens computed so far, excluding the prefix cache.
+    processed: u64,
+    /// Prefix-cache hit of the current request.
+    cached: u64,
+    /// Output tokens the engine reported for the current request.
+    decoded: u64,
+    /// `max_tokens` of the current request, recovered from `n_remain`.
+    limit: Option<u64>,
+}
+
+impl SlotProgress {
+    /// Sequence length before generation: prompt plus prefix cache.
+    fn prompt_len(self) -> u64 {
+        self.processed + self.cached
+    }
+}
+
+/// Turns llama.cpp `/slots` polls into monotonic input and output token totals.
+///
+/// `/slots` describes only the request occupying a slot, and its progress
+/// counters reset when that request finishes:
+///
+/// * `n_prompt_tokens` is the whole sequence length: prefix cache + prompt +
+///   tokens generated so far.
+/// * `n_prompt_tokens_processed` advances during prefill and then freezes.
+/// * `n_prompt_tokens_cache` is the prefix-cache hit, excluded from
+///   `llamacpp:prompt_tokens_total` as well.
+/// * `next_token[].n_decoded` is the count of accepted generated tokens.
+/// * `n_remain` is the remaining budget, so `n_decoded + n_remain` is the
+///   request's `max_tokens` while it runs.
+///
+/// Live counting uses `n_prompt_tokens_processed` and `n_decoded`, the two
+/// fields that report real progress. During speculative decoding
+/// (`--spec-type draft-mtp`) the sequence also grows with draft tokens that may
+/// be rejected, so `n_prompt_tokens` is not used as a live output counter.
+///
+/// When a request finishes, `n_prompt_tokens` is still the final sequence
+/// length while `n_prompt_tokens_processed`, `n_prompt_tokens_cache` and
+/// `n_decoded` read zero. That poll settles the request exactly:
+/// `n_prompt_tokens + 1` equals the `usage.total_tokens` the same request
+/// reports, which recovers the tokens generated between the last poll and
+/// completion (up to a whole request when polling was slow).
+#[derive(Clone, Debug, Default)]
+pub struct SlotTracker {
+    slots: HashMap<u64, SlotProgress>,
+    input_total: u64,
+    output_total: u64,
+    cached_total: u64,
+    request_total: u64,
+}
+
+impl SlotTracker {
+    /// Fold one `/slots` body into the running totals.
+    pub fn apply(&mut self, body: &str) -> Result<SlotCounts, String> {
+        let value: serde_json::Value = serde_json::from_str(body)
+            .map_err(|err| format!("failed to parse /slots: {err}"))?;
+        let slots = match value.as_array() {
+            Some(slots) => slots,
+            None => return Err("/slots did not return an array".to_string()),
+        };
+
+        let mut counts = SlotCounts::default();
+        for slot in slots {
+            let id = read_number(slot, "id");
+            let task = read_number(slot, "id_task");
+            let processing = slot
+                .get("is_processing")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let sequence = read_number(slot, "n_prompt_tokens");
+            let processed = read_number(slot, "n_prompt_tokens_processed");
+            let cached = read_number(slot, "n_prompt_tokens_cache");
+            let decoded = decoded_tokens(slot);
+            let limit = slot
+                .get("next_token")
+                .and_then(|value| value.as_array())
+                .and_then(|list| list.first())
+                .and_then(|entry| entry.get("n_remain"))
+                .and_then(|value| value.as_i64())
+                .filter(|remain| *remain >= 0)
+                .map(|remain| (remain as u64).saturating_add(decoded));
+
+            let previous = self.slots.get(&id).copied().unwrap_or_default();
+
+            if processing {
+                counts.in_flight += 1;
+                // Progress inside one request only moves forward, so counters
+                // that both fall back mean the slot switched to a new request,
+                // even when llama.cpp reused the task id and no idle poll was
+                // seen in between.
+                let restarted = processed < previous.processed && decoded < previous.decoded;
+                let switched =
+                    !previous.processing || (task != 0 && task != previous.task) || restarted;
+                let base = if switched {
+                    counts.request_delta += 1;
+                    SlotProgress::default()
+                } else {
+                    previous
+                };
+
+                let processed = processed.max(base.processed);
+                let cached = cached.max(base.cached);
+                let decoded = decoded.max(base.decoded);
+
+                // Prompt tokens are credited as prefill computes them; the
+                // prefix cache is tracked apart so totals match
+                // `llamacpp:prompt_tokens_total`, which excludes cached prompts.
+                counts.input_delta += processed - base.processed;
+                counts.cached_delta += cached - base.cached;
+                counts.output_delta += decoded - base.decoded;
+
+                self.slots.insert(
+                    id,
+                    SlotProgress {
+                        task,
+                        processing: true,
+                        processed,
+                        cached,
+                        decoded,
+                        limit: limit.or(base.limit),
+                    },
+                );
+            } else {
+                if previous.processing {
+                    let (settle_input, settle_output) = Self::settle(&previous, sequence);
+                    counts.input_delta += settle_input;
+                    counts.output_delta += settle_output;
+                }
+                self.slots.insert(id, SlotProgress { task, ..Default::default() });
+            }
+        }
+
+        self.input_total = self.input_total.saturating_add(counts.input_delta);
+        self.output_total = self.output_total.saturating_add(counts.output_delta);
+        self.cached_total = self.cached_total.saturating_add(counts.cached_delta);
+        self.request_total = self.request_total.saturating_add(counts.request_delta);
+
+        counts.input_total = self.input_total;
+        counts.output_total = self.output_total;
+        counts.cached_total = self.cached_total;
+        counts.request_total = self.request_total;
+        Ok(counts)
+    }
+
+    /// What a finished request produced beyond what the live counters reported,
+    /// as `(input tokens, output tokens)`.
+    ///
+    /// `sequence` is the `n_prompt_tokens` of the poll that found the slot idle:
+    /// llama.cpp keeps the final sequence length there, and it is one less than
+    /// the `usage.total_tokens` the request reports. Prompt tokens missed while
+    /// prefill ran are recovered from the same arithmetic, because the total
+    /// minus the generated tokens is the full prompt.
+    fn settle(previous: &SlotProgress, sequence: u64) -> (u64, u64) {
+        let total = sequence.saturating_add(1);
+        let generated = total
+            .saturating_sub(previous.prompt_len())
+            .min(previous.limit.unwrap_or(u64::MAX));
+        let prompt = total.saturating_sub(generated);
+        let uncached = prompt.saturating_sub(previous.cached);
+        (
+            uncached.saturating_sub(previous.processed),
+            generated.saturating_sub(previous.decoded),
+        )
+    }
+
+    /// Forget every slot, e.g. after the backend URL changed.
+    pub fn reset(&mut self) {
+        self.slots.clear();
+        self.input_total = 0;
+        self.output_total = 0;
+        self.cached_total = 0;
+        self.request_total = 0;
+    }
+}
+
+fn read_number(slot: &serde_json::Value, key: &str) -> u64 {
+    slot.get(key)
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0)
+}
+
+/// `next_token` holds one entry per slot in batch mode; sum their `n_decoded`.
+fn decoded_tokens(slot: &serde_json::Value) -> u64 {
+    slot.get("next_token")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| entry.get("n_decoded").and_then(|value| value.as_u64()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// Rolling rate state for one backend.
 #[derive(Clone, Debug, Default)]
 pub struct RateTracker {
@@ -596,13 +808,14 @@ impl RateTracker {
     }
 
     /// Rates from llama.cpp `/slots`, accumulated by the monitor.
-    pub fn update_slots(
-        &mut self,
-        input: Option<f64>,
-        output: Option<f64>,
-        requests: Option<f64>,
-    ) -> Rates {
-        self.update_cumulative(SourceKind::Slots, input, output, None, requests)
+    pub fn update_slots(&mut self, counts: &SlotCounts) -> Rates {
+        self.update_cumulative(
+            SourceKind::Slots,
+            Some(counts.input_total as f64),
+            Some(counts.output_total as f64),
+            Some(counts.cached_total as f64),
+            Some(counts.request_total as f64),
+        )
     }
 
     /// Rates reconstructed from captured plaintext HTTP traffic.
@@ -882,6 +1095,133 @@ mod tests {
         assert!((histogram.mean().unwrap() - 1.3).abs() < 1e-9);
         let p50 = histogram.quantile(0.5).expect("p50");
         assert!((0.1..=1.0).contains(&p50), "p50 {p50}");
+    }
+
+    /// Polls taken from a live llama.cpp server (speculative decoding enabled,
+    /// prefix cache warm). The request asked for max_tokens=100 and finished
+    /// with usage prompt_tokens=73 (42 cached) and completion_tokens=100.
+    const SLOTS_DECODING: &[&str] = &[
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":180,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":100,"n_decoded":0}]}]"#,
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":69,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":100,"n_decoded":0}]}]"#,
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":69,"n_prompt_tokens_processed":27,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":100,"n_decoded":0}]}]"#,
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":79,"n_prompt_tokens_processed":31,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":97,"n_decoded":3}]}]"#,
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":116,"n_prompt_tokens_processed":31,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":60,"n_decoded":40}]}]"#,
+        r#"[{"id":0,"id_task":3724,"is_processing":true,"n_prompt_tokens":166,"n_prompt_tokens_processed":31,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":10,"n_decoded":90}]}]"#,
+        // The request finished between two polls: progress counters are zero
+        // while n_prompt_tokens still holds the final sequence length.
+        r#"[{"id":0,"id_task":3736,"is_processing":false,"n_prompt_tokens":172,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]}]"#,
+    ];
+
+    fn apply_all(tracker: &mut SlotTracker, polls: &[&str]) -> SlotCounts {
+        let mut last = SlotCounts::default();
+        for poll in polls {
+            last = tracker.apply(poll).expect("parse slots");
+        }
+        last
+    }
+
+    #[test]
+    fn slots_count_live_progress_and_settle_the_finished_request() {
+        let mut tracker = SlotTracker::default();
+        let counts = apply_all(&mut tracker, SLOTS_DECODING);
+
+        // usage: prompt_tokens=73 of which 42 cached, completion_tokens=100.
+        // n_decoded had only reached 90, so the tail is settled at completion.
+        assert_eq!(counts.input_total, 31, "uncached prompt tokens");
+        assert_eq!(counts.cached_total, 42, "prefix cache");
+        assert_eq!(counts.output_total, 100, "generated tokens");
+        assert_eq!(counts.request_total, 1, "requests");
+        assert_eq!(counts.in_flight, 0);
+    }
+
+    #[test]
+    fn slots_input_total_matches_metrics_counter_convention() {
+        // llamacpp:prompt_tokens_total also excludes cached prompt tokens.
+        let mut tracker = SlotTracker::default();
+        let first = tracker.apply(SLOTS_DECODING[0]).unwrap();
+        assert_eq!(first.input_total, 0, "no prefill progress yet");
+        let counts = apply_all(&mut tracker, &SLOTS_DECODING[1..]);
+        assert_eq!(counts.input_total, 31);
+    }
+
+    #[test]
+    fn slots_respect_max_tokens_when_a_prompt_is_only_partly_observed() {
+        // Live capture of a max_tokens=4 request: prefill was sampled at 15 of
+        // 19 prompt tokens and generation never appeared in a poll, yet the idle
+        // slot reported n_prompt_tokens=64 (total_tokens=65).
+        let polls = [
+            r#"[{"id":0,"id_task":10,"is_processing":true,"n_prompt_tokens":44,"n_prompt_tokens_processed":2,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":4,"n_decoded":0}]}]"#,
+            r#"[{"id":0,"id_task":10,"is_processing":true,"n_prompt_tokens":57,"n_prompt_tokens_processed":15,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":4,"n_decoded":0}]}]"#,
+            r#"[{"id":0,"id_task":12,"is_processing":false,"n_prompt_tokens":64,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]}]"#,
+        ];
+        let mut tracker = SlotTracker::default();
+        let counts = apply_all(&mut tracker, &polls);
+
+        // timings: prompt_n=19, predicted_n=4. Without the n_remain budget the
+        // settlement would claim eight generated tokens.
+        assert_eq!(counts.input_total, 19);
+        assert_eq!(counts.cached_total, 42);
+        assert_eq!(counts.output_total, 4);
+    }
+
+    #[test]
+    fn slots_settle_requests_that_stop_at_the_eos_token() {
+        // Live capture: max_tokens=200, the model answered in 46 tokens.
+        let polls = [
+            r#"[{"id":0,"id_task":20,"is_processing":true,"n_prompt_tokens":103,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":200,"n_decoded":0}]}]"#,
+            r#"[{"id":0,"id_task":20,"is_processing":true,"n_prompt_tokens":103,"n_prompt_tokens_processed":19,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":200,"n_decoded":0}]}]"#,
+            r#"[{"id":0,"id_task":20,"is_processing":true,"n_prompt_tokens":140,"n_prompt_tokens_processed":19,"n_prompt_tokens_cache":42,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":163,"n_decoded":37}]}]"#,
+            r#"[{"id":0,"id_task":22,"is_processing":false,"n_prompt_tokens":106,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]}]"#,
+        ];
+        let mut tracker = SlotTracker::default();
+        let counts = apply_all(&mut tracker, &polls);
+
+        // usage: prompt_tokens=61 (42 cached), completion_tokens=46.
+        assert_eq!(counts.input_total, 19);
+        assert_eq!(counts.cached_total, 42);
+        assert_eq!(counts.output_total, 46);
+        assert_eq!(counts.request_total, 1);
+    }
+
+    #[test]
+    fn slots_reuse_after_a_request_without_an_idle_poll() {
+        // Two consecutive requests on one slot, the second starting before the
+        // monitor happened to see the slot idle.
+        let polls = [
+            r#"[{"id":0,"id_task":30,"is_processing":true,"n_prompt_tokens":15,"n_prompt_tokens_processed":10,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":3,"n_decoded":5}]}]"#,
+            r#"[{"id":0,"id_task":31,"is_processing":true,"n_prompt_tokens":17,"n_prompt_tokens_processed":6,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":10,"n_decoded":0}]}]"#,
+            r#"[{"id":0,"id_task":31,"is_processing":true,"n_prompt_tokens":23,"n_prompt_tokens_processed":17,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":true,"has_new_line":true,"n_remain":4,"n_decoded":6}]}]"#,
+            r#"[{"id":0,"id_task":32,"is_processing":false,"n_prompt_tokens":26,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]}]"#,
+        ];
+        let mut tracker = SlotTracker::default();
+        let counts = apply_all(&mut tracker, &polls);
+
+        // First request: 10 prompt tokens, 5 generated. Second: 17 prompt
+        // tokens, 10 generated. n_prompt_tokens of each poll is the length of
+        // the sequence the slot is holding.
+        assert_eq!(counts.input_total, 27);
+        assert_eq!(counts.output_total, 15);
+        assert_eq!(counts.request_total, 2);
+    }
+
+    #[test]
+    fn slots_ignore_an_idle_backend() {
+        let mut tracker = SlotTracker::default();
+        let idle = r#"[{"id":0,"id_task":0,"is_processing":false,"n_prompt_tokens":0,"n_prompt_tokens_processed":0,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":false,"has_new_line":false,"n_remain":-1,"n_decoded":0}]}]"#;
+        for _ in 0..4 {
+            let counts = tracker.apply(idle).unwrap();
+            assert_eq!(counts.input_total, 0);
+            assert_eq!(counts.output_total, 0);
+            assert_eq!(counts.request_total, 0);
+            assert_eq!(counts.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn slots_reject_a_response_that_is_not_an_array() {
+        let mut tracker = SlotTracker::default();
+        assert!(tracker.apply(r#"{"error":"nope"}"#).is_err());
+        assert!(tracker.apply("not json").is_err());
     }
 
     #[test]

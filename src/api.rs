@@ -939,4 +939,206 @@ mod tests {
             assert!(error < 0.05, "engine {engine} vs server {predicted_per_second}");
         }
     }
+
+    /// One completion request driven while `/slots` is polled at the cadence the
+    /// dashboard worker uses, so the samples come from the same code path the UI
+    /// renders.
+    struct LiveWatch {
+        response: Response,
+        /// Output rate of every poll, paired with the requests the slot reported
+        /// busy at that moment.
+        samples: Vec<(f64, u64)>,
+        counts: crate::metrics::SlotCounts,
+    }
+
+    fn watch_slots(prompt: &str, max_tokens: u64) -> LiveWatch {
+        let backend = live_backend();
+        let mut connection = Connection::new(&backend.url).unwrap();
+        let caps = detect_capabilities(&mut connection, &backend, 2_000);
+        assert!(caps.has_slots, "no GET /slots at {}", backend.url);
+        let model = live_model(&mut connection, &backend);
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": false,
+        })
+        .to_string();
+
+        // A llama.cpp server with one slot serialises requests, so a request
+        // left over from another test would be counted into this one. Wait for
+        // the slot to be idle.
+        for _ in 0..40 {
+            let idle = fetch_slots(&mut connection, &backend, 2_000)
+                .expect("fetch slots")
+                .contains("\"is_processing\":false");
+            if idle {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        // The completion runs on its own connection while the monitor polls.
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn({
+            let url = backend.url.clone();
+            let api_key = backend.api_key.clone();
+            move || {
+                let result = Connection::new(&url)
+                    .and_then(|mut client| client.post("/v1/chat/completions", &body, &api_key, 120_000));
+                let _ = tx.send(result);
+            }
+        });
+
+        let mut slots = crate::metrics::SlotTracker::default();
+        let mut tracker = RateTracker::default();
+        let mut samples = Vec::new();
+        let mut previous_total = 0u64;
+        let mut previous_at = std::time::Instant::now();
+        let response = loop {
+            let body = fetch_slots(&mut connection, &backend, 2_000).expect("fetch slots");
+            let counts = slots.apply(&body).expect("parse slots");
+            let now = std::time::Instant::now();
+            let out_tps = tracker.update_slots(&counts).out_tps;
+            if std::env::var("CT2MON_TRACE").is_ok() {
+                println!(
+                    "poll: dt={:.3} delta={} in_flight={} total={} out_tps={:.1}",
+                    now.duration_since(previous_at).as_secs_f64(),
+                    counts.output_total - previous_total,
+                    counts.in_flight,
+                    counts.output_total,
+                    out_tps,
+                );
+            }
+            previous_at = now;
+            previous_total = counts.output_total;
+            samples.push((out_tps, counts.in_flight));
+            if let Ok(result) = rx.try_recv() {
+                break result.expect("completion request");
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+
+        // The next poll finds the slot idle, which is where a finished request
+        // is settled against its final sequence length.
+        let body = fetch_slots(&mut connection, &backend, 2_000).expect("fetch slots");
+        let counts = slots.apply(&body).expect("parse slots");
+        LiveWatch {
+            response,
+            samples,
+            counts,
+        }
+    }
+
+    fn usage_of(response: &Response) -> Value {
+        assert_eq!(
+            response.status,
+            200,
+            "body {}",
+            truncate(&response.body, 200)
+        );
+        serde_json::from_str(&response.body).expect("json response")
+    }
+
+    /// Run with:
+    ///   CT2MON_UPSTREAM=http://127.0.0.1:8080 cargo test live_slots -- --ignored --nocapture
+    ///
+    /// `/slots` totals must match the usage the same request reports.
+    #[test]
+    #[ignore]
+    fn live_slots_totals_match_server_usage() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let watch = watch_slots(
+            &format!("Explain in a few sentences why {nonce} is a prime number."),
+            120,
+        );
+        let value = usage_of(&watch.response);
+        let usage = &value["usage"];
+        let timings = &value["timings"];
+        let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap();
+        let completion_tokens = usage["completion_tokens"].as_u64().unwrap();
+        let cached_tokens = usage
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+
+        println!(
+            "usage: prompt={prompt_tokens} cached={cached_tokens} completion={completion_tokens} | \
+             timings: prompt_n={} cache_n={} predicted_n={} predicted={:.2} tok/s | \
+             /slots: input={} cached={} output={} requests={} | polls={}",
+            timings["prompt_n"].as_u64().unwrap_or(0),
+            timings["cache_n"].as_u64().unwrap_or(0),
+            timings["predicted_n"].as_u64().unwrap_or(0),
+            timings["predicted_per_second"].as_f64().unwrap_or(0.0),
+            watch.counts.input_total,
+            watch.counts.cached_total,
+            watch.counts.output_total,
+            watch.counts.request_total,
+            watch.samples.len(),
+        );
+
+        assert_eq!(watch.counts.output_total, completion_tokens, "generated tokens");
+        assert_eq!(
+            watch.counts.input_total + watch.counts.cached_total,
+            prompt_tokens,
+            "prompt tokens including the prefix cache"
+        );
+        assert_eq!(watch.counts.request_total, 1, "requests");
+    }
+
+    /// Run with:
+    ///   CT2MON_UPSTREAM=http://127.0.0.1:8080 cargo test live_slots_rate -- --ignored --nocapture
+    ///
+    /// The point of `/slots`: a decode rate that moves while the request is still
+    /// generating, which `/metrics` cannot offer because llama.cpp credits its
+    /// counters when a request finishes.
+    #[test]
+    #[ignore]
+    fn live_slots_rate_tracks_generation_in_real_time() {
+        let watch = watch_slots("Describe how a river delta forms, in one paragraph.", 150);
+        let value = usage_of(&watch.response);
+        let timings = &value["timings"];
+        let completion_tokens = value["usage"]["completion_tokens"].as_u64().unwrap();
+        let predicted = timings["predicted_per_second"].as_f64().unwrap_or(0.0);
+
+        // Polls taken while the request was running and the rate was non-zero.
+        let live: Vec<f64> = watch
+            .samples
+            .iter()
+            .filter(|(_, in_flight)| *in_flight > 0)
+            .map(|(out_tps, _)| *out_tps)
+            .filter(|out_tps| *out_tps > 0.0)
+            .collect();
+        println!(
+            "predicted_per_second={predicted:.2} completion_tokens={completion_tokens} | \
+             live out_tps samples: {:?}",
+            live.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>()
+        );
+
+        // Tokens had to be visible while the request was still running.
+        assert!(
+            live.len() >= 3,
+            "only {} live samples, /slots is not updating per token",
+            live.len()
+        );
+        let partial = watch
+            .samples
+            .iter()
+            .any(|(out_tps, in_flight)| *in_flight > 0 && *out_tps > 0.0);
+        assert!(partial, "no live token progress before completion");
+
+        let mut sorted = live.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = sorted[sorted.len() / 2];
+        if predicted > 0.0 {
+            let error = (median - predicted).abs() / predicted;
+            println!("median live rate {median:.1} tok/s vs server {predicted:.1} tok/s: {:.1}% off", error * 100.0);
+            assert!(error < 0.25, "live rate {median} vs server {predicted}");
+        }
+    }
 }

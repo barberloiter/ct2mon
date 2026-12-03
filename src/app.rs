@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -172,14 +172,6 @@ const POLL_TIMEOUT_MS: u64 = 2_000;
 /// llama.cpp `/slots` is cheap; poll it fast enough to look live.
 const SLOTS_POLL_MS: u64 = 250;
 
-/// Previous counters for one llama.cpp slot, used to turn the slot's
-/// per-request `n_decoded` into a monotonic token total.
-#[derive(Default)]
-struct SlotPrev {
-    task: u64,
-    decoded: u64,
-    input: u64,
-}
 
 pub struct App {
     pub config: Config,
@@ -225,8 +217,7 @@ pub struct App {
     /// True when the latest proxy samples contain estimated token counts.
     pub proxy_estimated: bool,
     proxy_last_event: u64,
-    slot_prev: HashMap<u64, SlotPrev>,
-    slot_totals: (u64, u64, u64),
+    slots: metrics::SlotTracker,
     /// Packet-capture fallback, running while the chosen source is capture.
     capture_sniffer: Option<Sniffer>,
 }
@@ -330,8 +321,7 @@ impl App {
             proxy,
             proxy_estimated: false,
             proxy_last_event: 0,
-            slot_prev: HashMap::new(),
-            slot_totals: (0, 0, 0),
+            slots: metrics::SlotTracker::default(),
             capture_sniffer: None,
         }
     }
@@ -395,8 +385,7 @@ impl App {
                     self.source_note = note;
                     self.precision = precision_for(source, service);
                     if source != SourceKind::Slots {
-                        self.slot_prev.clear();
-                        self.slot_totals = (0, 0, 0);
+                        self.slots.reset();
                     }
                     self.sync_capture_sniffer(source);
                 }
@@ -484,97 +473,24 @@ impl App {
         self.push_history();
     }
 
-    /// llama.cpp `/slots`: turn each slot's per-request `n_decoded` into a
-    /// monotonic total, so a request restarting at zero does not produce a
-    /// negative rate or a double count.
+    /// llama.cpp `/slots`: monotonic per-token input and output totals.
     fn apply_slots(&mut self, body: &str) {
-        let value: serde_json::Value = match serde_json::from_str(body) {
-            Ok(value) => value,
+        let counts = match self.slots.apply(body) {
+            Ok(counts) => counts,
             Err(err) => {
-                self.error = Some(format!("failed to parse /slots: {err}"));
+                self.error = Some(err);
                 return;
             }
         };
-        let Some(slots) = value.as_array() else {
-            self.error = Some("/slots did not return an array".to_string());
-            return;
-        };
 
-        let mut input_delta = 0u64;
-        let mut output_delta = 0u64;
-        let mut req_delta = 0u64;
-        let mut in_flight = 0u64;
-
-        for slot in slots {
-            let id = slot.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let task = slot.get("id_task").and_then(|v| v.as_u64()).unwrap_or(0);
-            let processing = slot
-                .get("is_processing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let input_now = slot
-                .get("n_prompt_tokens_processed")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let decoded_now: u64 = slot
-                .get("next_token")
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|token| token.get("n_decoded").and_then(|v| v.as_u64()))
-                        .sum()
-                })
-                .unwrap_or(0);
-
-            let prev = self.slot_prev.entry(id).or_default();
-            if processing {
-                in_flight += 1;
-                if task != 0 && task != prev.task {
-                    req_delta += 1;
-                    prev.task = task;
-                    prev.decoded = 0;
-                    prev.input = 0;
-                }
-                if input_now >= prev.input {
-                    input_delta += input_now - prev.input;
-                } else {
-                    // New request reused the same task id.
-                    input_delta += input_now;
-                }
-                prev.input = input_now;
-                if decoded_now >= prev.decoded {
-                    output_delta += decoded_now - prev.decoded;
-                } else {
-                    output_delta += decoded_now;
-                }
-                prev.decoded = decoded_now;
-            } else {
-                // The next task starts from zero; tokens already observed were
-                // added on the previous poll.
-                prev.decoded = 0;
-                prev.input = 0;
-                if task != 0 {
-                    prev.task = task;
-                }
-            }
-        }
-
-        self.slot_totals.0 = self.slot_totals.0.saturating_add(input_delta);
-        self.slot_totals.1 = self.slot_totals.1.saturating_add(output_delta);
-        self.slot_totals.2 = self.slot_totals.2.saturating_add(req_delta);
-
-        let rates = self.tracker.update_slots(
-            Some(self.slot_totals.0 as f64),
-            Some(self.slot_totals.1 as f64),
-            Some(self.slot_totals.2 as f64),
-        );
+        let rates = self.tracker.update_slots(&counts);
         self.apply_rates(&rates);
 
         let mut snapshot = self.snapshot.clone().unwrap_or_default();
-        snapshot.input_tokens = self.slot_totals.0;
-        snapshot.output_tokens = self.slot_totals.1;
-        snapshot.requests = self.slot_totals.2;
-        snapshot.in_flight = in_flight;
+        snapshot.input_tokens = counts.input_total;
+        snapshot.output_tokens = counts.output_total;
+        snapshot.requests = counts.request_total;
+        snapshot.in_flight = counts.in_flight;
         snapshot.model = self.models.first().cloned();
         self.error = None;
         self.snapshot = Some(snapshot);
