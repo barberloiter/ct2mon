@@ -6,11 +6,11 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use crate::app::{App, Field, InputState, SortKey, Tab};
+use crate::app::{App, ConfirmState, Field, InputState, SortKey, Tab};
 use crate::metrics::SourceKind;
 use crate::module::{self, ModuleSpec, Section};
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     let chunks = if app.is_filtered() {
         Layout::vertical([
             Constraint::Length(3),
@@ -45,6 +45,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if let Some(input) = &app.input {
         draw_input(frame, input);
+    }
+    if let Some(confirm) = &app.confirm {
+        draw_confirm(frame, confirm);
     }
 }
 
@@ -529,7 +532,7 @@ fn draw_requests(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(table, area);
 }
 
-fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_process(frame: &mut Frame, app: &mut App, area: Rect) {
     let gpu_height = (app.system.gpus.len().max(1) as u16 + 2).min(5);
     let parts = Layout::vertical([Constraint::Length(gpu_height), Constraint::Min(8)]).split(area);
 
@@ -561,10 +564,17 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
         parts[0],
     );
 
+    // Copy the table settings before the mutable borrow below: the sorted
+    // list holds references into the app's process data.
+    let proc_selected = app.proc_selected;
+    let sort_key = app.sort_key;
+    let sort_desc = app.sort_desc;
+    let filter = app.filter.clone();
+    let proc_ms = app.config.proc_ms;
     let filtered = app.filtered_sorted();
     let visible = parts[1].height.saturating_sub(3) as usize;
-    let offset = if visible > 0 && app.proc_selected >= visible {
-        app.proc_selected + 1 - visible
+    let offset = if visible > 0 && proc_selected >= visible {
+        proc_selected + 1 - visible
     } else {
         0
     };
@@ -573,7 +583,7 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
         "PID", "USER", "CPU%", "MEM%", "RSS", "GPU0", "GPU1", "GPU2", "NET", "READ", "WRITE",
         "COMMAND",
     ];
-    let sort_col = match app.sort_key {
+    let sort_col = match sort_key {
         SortKey::Pid => 0,
         SortKey::User => 1,
         SortKey::Cpu => 2,
@@ -587,7 +597,7 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
         SortKey::Write => 10,
         SortKey::Name => 11,
     };
-    let arrow = if app.sort_desc { "▼" } else { "▲" };
+    let arrow = if sort_desc { "▼" } else { "▲" };
     let header_cells = headers
         .iter()
         .enumerate()
@@ -611,7 +621,7 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut rows: Vec<Row> = Vec::new();
     for (index, proc_info) in filtered.iter().skip(offset).take(visible).enumerate() {
-        let selected = offset + index == app.proc_selected;
+        let selected = offset + index == proc_selected;
         let gpu_text = |value: Option<f64>| {
             value
                 .map(|v| format!("{v:.0}%"))
@@ -672,18 +682,20 @@ fn draw_process(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(10),
         Constraint::Min(16),
     ];
-    let title = if app.filter.is_empty() {
+    let title = if filter.is_empty() {
         format!(
-            " Processes · sort by {} {} · s sort  r reverse  / filter ",
-            app.sort_key.label(),
-            arrow
+            " Processes · sort by {} {} · s sort  r reverse  / filter  k kill  t stop  every {} ms ",
+            sort_key.label(),
+            arrow,
+            proc_ms
         )
     } else {
         format!(
-            " Processes · filter \"{}\" · sort by {} {} ",
-            app.filter,
-            app.sort_key.label(),
-            arrow
+            " Processes · filter \"{}\" · sort by {} {}  k kill  t stop  every {} ms ",
+            filter,
+            sort_key.label(),
+            arrow,
+            proc_ms
         )
     };
     let table = Table::new(rows, widths)
@@ -970,10 +982,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut help = vec![
         Line::from("↑/↓ select   Enter activate   a add   d delete"),
-        Line::from("u URL   k Key   n Name   p poll interval (ms)"),
+        Line::from("u URL   k Key   n Name   p poll interval (ms)   P process page interval (ms)"),
         Line::from("m source: auto/proxy/slots/metrics/capture/stats/probe   M model"),
         Line::from("  auto picks the most precise: slots > metrics > stats > capture"),
-        Line::from("s pause/resume   e export CSV   q quit"),
+        Line::from("s pause/resume   e export CSV   q minimize   Esc / Q quit"),
         Line::from("x proxy on/off   X proxy listen address"),
         Line::from("c open config file in $VISUAL/$EDITOR (re-read on close)"),
         Line::from("dashboard layout: config.json -> dashboard.rows (one list per screen row)"),
@@ -1057,17 +1069,17 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "monitoring: off (s start)"
     };
     let hint = if app.is_filtered() {
-        "Esc full dashboard  s pause  e export CSV"
+        "Esc close  s pause  e export CSV"
     } else {
         match app.tab {
-            Tab::System => "s sort  r reverse  / filter  ↑↓ scroll",
-            Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p/m/M/o  x proxy  X listen  c config",
+            Tab::System => "s sort  r reverse  / filter  ↑↓ scroll  k kill  t stop",
+            Tab::Settings => "↑↓ select  Enter activate  a/d/u/k/n/p/P/m/M/o  x proxy  X listen  c config",
             _ => "Tab switch  1-4 pages  e export CSV",
         }
     };
     let line = Line::from(vec![
-        Span::styled(" q quit ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
-        Span::raw(format!("  {}   {}", hint, mode)),
+        Span::styled(" q minimize ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
+        Span::raw(format!("  Esc/Q quit   {}   {}", hint, mode)),
     ]);
     frame.render_widget(Paragraph::new(line).block(Block::bordered()), area);
 }
@@ -1081,6 +1093,7 @@ fn draw_input(frame: &mut Frame, input: &InputState) {
         Field::Name => " Edit name ",
         Field::Model => " Model for speed probes (blank = first model from /v1/models) ",
         Field::Poll => " Poll interval (ms, 200-10000) ",
+        Field::Proc => " Process page interval (ms, 1000-15000) ",
         Field::Probe => " Probe interval (ms, 2000-120000) ",
         Field::ProxyListen => " Proxy listen address (host:port, e.g. 127.0.0.1:8090) ",
         Field::Filter => " Filter processes (empty = all) ",
@@ -1096,6 +1109,36 @@ fn draw_input(frame: &mut Frame, input: &InputState) {
     frame.render_widget(
         Paragraph::new(text)
             .block(Block::bordered().title(title))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// Confirmation prompt for killing/stopping a process (System page, `k`/`t`).
+fn draw_confirm(frame: &mut Frame, confirm: &ConfirmState) {
+    let area = centered_rect(60, 25, frame.area());
+    frame.render_widget(Clear, area);
+    let action = if confirm.force { "Kill" } else { "Stop" };
+    let signal = if confirm.force { "SIGKILL" } else { "SIGTERM" };
+    let cmd = if confirm.cmd.chars().count() > 40 {
+        format!("{}…", confirm.cmd.chars().take(40).collect::<String>())
+    } else {
+        confirm.cmd.clone()
+    };
+    let text = Text::from(vec![
+        Line::from(format!(
+            "{action} process {} ({cmd})?",
+            confirm.pid
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("sends {signal}   y/Enter confirm   n/Esc cancel"),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(Block::bordered().title(format!(" {action} process ")))
             .wrap(Wrap { trim: false }),
         area,
     );

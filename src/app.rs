@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,6 +38,7 @@ pub enum Field {
     Name,
     Model,
     Poll,
+    Proc,
     Probe,
     ProxyListen,
     Filter,
@@ -101,6 +103,15 @@ impl SortKey {
 pub struct InputState {
     pub field: Field,
     pub buffer: String,
+}
+
+/// Pending signal confirmation for the process table (`k` kill / `t` stop).
+/// The signal is only sent once the user confirms the prompt.
+pub struct ConfirmState {
+    pub pid: u32,
+    pub cmd: String,
+    /// True sends SIGKILL (kill); false sends SIGTERM (stop).
+    pub force: bool,
 }
 
 /// One point of the dashboard history and the CSV export.
@@ -173,6 +184,9 @@ pub enum Update {
 const POLL_TIMEOUT_MS: u64 = 2_000;
 /// llama.cpp `/slots` is cheap; poll it fast enough to look live.
 const SLOTS_POLL_MS: u64 = 250;
+/// Slowest repaint interval when nothing changed: keeps the screen alive
+/// without rebuilding the widget tree on every poll tick.
+const IDLE_REDRAW_MS: u64 = 1_000;
 
 
 pub struct App {
@@ -189,6 +203,8 @@ pub struct App {
     pub tab: Tab,
     pub selected: usize,
     pub input: Option<InputState>,
+    /// Confirmation prompt for killing/stopping a process (System page).
+    pub confirm: Option<ConfirmState>,
     pub status: Option<(String, Instant)>,
     pub in_tps: f64,
     pub out_tps: f64,
@@ -211,11 +227,22 @@ pub struct App {
     pub sort_key: SortKey,
     pub sort_desc: bool,
     pub filter: String,
+    /// Filter+sort result for the process table: indices into `procs`.
+    /// Rebuilt only when the list, the filter, or the sort order changes,
+    /// instead of re-sorting every row on every frame.
+    proc_order: Vec<usize>,
+    proc_order_dirty: bool,
+    /// Set whenever something visible changed. The render loop draws on this
+    /// flag instead of rebuilding the whole widget tree every poll tick.
+    dirty: bool,
     sampler: SystemSampler,
     tracker: RateTracker,
     target: Arc<Mutex<Target>>,
     rx: mpsc::Receiver<Update>,
     proc_rx: mpsc::Receiver<Vec<ProcInfo>>,
+    /// Current sampling interval of the process sampler thread, shared so `P` on
+    /// Settings takes effect without restarting the thread.
+    proc_cadence: Arc<AtomicU64>,
     last_sys: Instant,
     /// Built-in reverse proxy, when enabled in the config.
     pub proxy: Option<ProxyHandle>,
@@ -270,16 +297,31 @@ impl App {
         let rx = spawn_worker(target.clone());
 
         let (proc_tx, proc_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut sampler = ProcSampler::new();
-            loop {
-                thread::sleep(Duration::from_secs(1));
-                let list = sampler.sample();
-                if proc_tx.send(list).is_err() {
-                    return;
+        // The process page samples `ps`-style data plus `ss` and GPU counters, so it
+        // runs on its own cadence (`proc_ms`) instead of following the UI poll rate.
+        // Sleeping in short slices lets a changed interval take effect immediately.
+        let proc_cadence = Arc::new(AtomicU64::new(config.proc_ms));
+        {
+            let proc_cadence = proc_cadence.clone();
+            thread::spawn(move || {
+                let mut sampler = ProcSampler::new();
+                loop {
+                    // Sample right away so the page is populated on startup, then
+                    // wait out the configured interval before the next sample.
+                    let list = sampler.sample();
+                    if proc_tx.send(list).is_err() {
+                        return;
+                    }
+                    let target = proc_cadence.load(AtomicOrdering::Relaxed);
+                    let mut slept = 0u64;
+                    while slept < target {
+                        let step = target.saturating_sub(slept).min(200);
+                        thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let mut sampler = SystemSampler::new();
         sampler.set_backend_port(config.backends[config.active].port());
@@ -296,6 +338,7 @@ impl App {
             tab: Tab::Dashboard,
             selected: 0,
             input: None,
+            confirm: None,
             status: None,
             in_tps: 0.0,
             out_tps: 0.0,
@@ -318,11 +361,15 @@ impl App {
             sort_key: SortKey::Cpu,
             sort_desc: true,
             filter: String::new(),
+            proc_order: Vec::new(),
+            proc_order_dirty: true,
+            dirty: true,
             sampler,
             tracker: RateTracker::default(),
             target,
             rx,
             proc_rx,
+            proc_cadence,
             last_sys: Instant::now() - Duration::from_secs(2),
             proxy,
             proxy_estimated: false,
@@ -333,21 +380,40 @@ impl App {
     }
 
     pub fn run<B: RatatuiBackend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
+        // Rebuilding the whole widget tree costs real CPU on a busy machine,
+        // so a frame is drawn only when something changed (`dirty`), plus a
+        // slow fallback so the screen recovers from anything that
+        // desynchronised it (a resize that raced a draw, terminal corruption).
+        let mut last_draw = Instant::now() - Duration::from_millis(IDLE_REDRAW_MS);
         loop {
-            terminal.draw(|frame| ui::draw(frame, self))?;
+            if self.dirty || last_draw.elapsed() >= Duration::from_millis(IDLE_REDRAW_MS) {
+                terminal.draw(|frame| ui::draw(frame, self))?;
+                last_draw = Instant::now();
+                self.dirty = false;
+            }
             if event::poll(Duration::from_millis(80))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press && self.handle_key(key) {
-                        return Ok(());
+                match event::read()? {
+                    Event::Key(key) => {
+                        if key.kind == KeyEventKind::Press && self.handle_key(key) {
+                            return Ok(());
+                        }
+                        self.dirty = true;
                     }
+                    // Resize and anything else: repaint so the layout follows.
+                    _ => self.dirty = true,
                 }
             }
-            self.drain();
+            if self.drain() {
+                self.dirty = true;
+            }
             self.sample_system();
         }
     }
 
-    fn drain(&mut self) {
+    /// Apply everything the worker threads sent. Returns true when at least
+    /// one update was applied, so the caller knows to repaint.
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(update) = self.rx.try_recv() {
             // While the proxy owns the token counters, ignore late polling
             // updates (a runtime toggle can leave one queued).
@@ -363,6 +429,7 @@ impl App {
             {
                 continue;
             }
+            changed = true;
             match update {
                 Update::Snapshot(snapshot) => self.apply_stats(snapshot),
                 Update::Metrics(body) => self.apply_metrics(body),
@@ -399,11 +466,14 @@ impl App {
             }
         }
         while let Ok(list) = self.proc_rx.try_recv() {
+            changed = true;
             self.procs = list;
+            self.proc_order_dirty = true;
             if self.proc_selected >= self.procs.len() {
                 self.proc_selected = self.procs.len().saturating_sub(1);
             }
         }
+        changed
     }
 
     /// ct2 translation backend: use its per-second buckets when present.
@@ -492,14 +562,16 @@ impl App {
         let rates = self.tracker.update_slots(&counts);
         self.apply_rates(&rates);
 
-        let mut snapshot = self.snapshot.clone().unwrap_or_default();
+        // Update the snapshot in place: cloning it (request log, buckets)
+        // every poll was pure allocation churn.
+        let model = self.models.first().cloned();
+        let snapshot = self.snapshot.get_or_insert_with(Snapshot::default);
         snapshot.input_tokens = counts.input_total;
         snapshot.output_tokens = counts.output_total;
         snapshot.requests = counts.request_total;
         snapshot.in_flight = counts.in_flight;
-        snapshot.model = self.models.first().cloned();
+        snapshot.model = model;
         self.error = None;
-        self.snapshot = Some(snapshot);
         self.push_history();
     }
 
@@ -530,7 +602,7 @@ impl App {
         });
         trim(&mut self.activity, 60);
 
-        let mut snapshot = self.snapshot.clone().unwrap_or_default();
+        let snapshot = self.snapshot.get_or_insert_with(Snapshot::default);
         snapshot.in_flight = snapshot.in_flight.max(1);
         snapshot.requests = snapshot.requests.saturating_add(1);
         snapshot.output_tokens = snapshot.output_tokens.saturating_add(completion_tokens);
@@ -538,7 +610,6 @@ impl App {
         snapshot.latency_p95_ms = seconds * 1000.0;
         snapshot.latency_p50_ms = seconds * 1000.0;
         self.error = None;
-        self.snapshot = Some(snapshot);
         self.push_history();
     }
 
@@ -584,15 +655,25 @@ impl App {
     }
 
     fn push_history(&mut self) {
-        let snapshot = self.snapshot.clone().unwrap_or_default();
+        // Copy the few fields the history needs: cloning the whole snapshot
+        // (request log, stat buckets) ran on every single poll.
+        let (in_flight, p50, p95, errors) = match &self.snapshot {
+            Some(snapshot) => (
+                snapshot.in_flight,
+                snapshot.latency_p50_ms,
+                snapshot.latency_p95_ms,
+                snapshot.errors,
+            ),
+            None => (0, 0.0, 0.0, 0),
+        };
         self.samples.push_back(Sample {
             ts: unix_now(),
             in_tps: self.in_tps,
             out_tps: self.out_tps,
-            in_flight: snapshot.in_flight,
-            p50: snapshot.latency_p50_ms,
-            p95: snapshot.latency_p95_ms,
-            errors: snapshot.errors,
+            in_flight,
+            p50,
+            p95,
+            errors,
         });
         while self.samples.len() > 3600 {
             self.samples.pop_front();
@@ -605,10 +686,12 @@ impl App {
             self.sample_proxy();
             self.sample_capture();
             self.last_sys = Instant::now();
+            self.dirty = true;
         }
         if let Some((_, at)) = &self.status {
             if at.elapsed() > Duration::from_secs(4) {
                 self.status = None;
+                self.dirty = true;
             }
         }
     }
@@ -663,7 +746,8 @@ impl App {
             .map(|event| event.duration_ms)
             .collect();
 
-        let mut current = self.snapshot.clone().unwrap_or_default();
+        // Update the snapshot in place instead of cloning it every second.
+        let current = self.snapshot.get_or_insert_with(Snapshot::default);
         current.input_tokens = snapshot.input_tokens;
         current.output_tokens = snapshot.output_tokens;
         current.requests = snapshot.requests;
@@ -678,7 +762,6 @@ impl App {
                 .rev()
                 .find_map(|event| event.model.clone());
         }
-        self.snapshot = Some(current);
         self.proxy_estimated = snapshot
             .recent
             .iter()
@@ -709,14 +792,15 @@ impl App {
         );
         self.apply_rates(&rates);
 
-        let mut current = self.snapshot.clone().unwrap_or_default();
+        // Update the snapshot in place instead of cloning it every second.
+        let model = self.models.first().cloned();
+        let current = self.snapshot.get_or_insert_with(Snapshot::default);
         current.input_tokens = counts.input_tokens;
         current.output_tokens = counts.output_tokens;
         current.requests = counts.requests;
         if current.model.is_none() {
-            current.model = self.models.first().cloned();
+            current.model = model;
         }
-        self.snapshot = Some(current);
         self.push_history();
     }
 
@@ -785,33 +869,117 @@ impl App {
         self.dashboard_override.is_some()
     }
 
-    fn clear_dashboard_filter(&mut self) {
-        if self.dashboard_override.take().is_some() {
-            self.tab = Tab::Dashboard;
-            self.status = Some(("full dashboard restored".into(), Instant::now()));
+    /// Processes to draw, filtered and sorted. The filter+sort result is
+    /// cached as indices into `procs` and rebuilt only when the list, the
+    /// filter, or the sort order changes: sorting every row on every frame
+    /// was the largest per-draw cost on the System page.
+    pub fn filtered_sorted(&mut self) -> Vec<&ProcInfo> {
+        if self.proc_order_dirty {
+            self.rebuild_proc_order();
         }
+        self.proc_order
+            .iter()
+            .filter_map(|index| self.procs.get(*index))
+            .collect()
     }
 
-    pub fn filtered_sorted(&self) -> Vec<&ProcInfo> {
+    fn rebuild_proc_order(&mut self) {
         let needle = self.filter.trim().to_lowercase();
-        let mut items: Vec<&ProcInfo> = self
+        let mut order: Vec<usize> = self
             .procs
             .iter()
-            .filter(|proc_info| {
+            .enumerate()
+            .filter(|(_, proc_info)| {
                 needle.is_empty()
                     || proc_info.cmd.to_lowercase().contains(&needle)
                     || proc_info.user.to_lowercase().contains(&needle)
             })
+            .map(|(index, _)| index)
             .collect();
-        items.sort_by(|a, b| {
-            let order = compare_proc(a, b, self.sort_key);
-            if self.sort_desc {
+        let procs = &self.procs;
+        let desc = self.sort_desc;
+        let key = self.sort_key;
+        order.sort_by(|a, b| {
+            let order = compare_proc(&procs[*a], &procs[*b], key);
+            if desc {
                 order.reverse()
             } else {
                 order
             }
         });
-        items
+        self.proc_order = order;
+        self.proc_order_dirty = false;
+    }
+
+    /// Hide the terminal window to the taskbar. The Ctrl+Shift+Esc shortcut
+    /// (`ct2mon-launch`) raises it again; sampling keeps running meanwhile.
+    fn minimize_window(&mut self) {
+        let ok = crate::wm::minimize_window();
+        if !ok {
+            self.status = Some((
+                "cannot minimize here (no window manager route); press Ctrl+C or Q to quit"
+                    .into(),
+                Instant::now(),
+            ));
+        }
+    }
+
+    /// Open the confirmation prompt for signalling the selected process.
+    /// `force` selects SIGKILL (kill); otherwise SIGTERM (stop). PID 1 and
+    /// ct2mon itself are never offered.
+    fn ask_signal(&mut self, force: bool) {
+        let selected = self.proc_selected;
+        let list = self.filtered_sorted();
+        let Some(proc_info) = list.get(selected) else {
+            return;
+        };
+        let pid = proc_info.pid;
+        let cmd = proc_info.cmd.clone();
+        if pid == 1 {
+            self.status = Some(("refusing to signal pid 1".into(), Instant::now()));
+            return;
+        }
+        if pid == std::process::id() {
+            self.status = Some(("refusing to signal ct2mon itself".into(), Instant::now()));
+            return;
+        }
+        self.confirm = Some(ConfirmState {
+            pid,
+            cmd,
+            force,
+        });
+    }
+
+    fn handle_confirm(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                if let Some(state) = self.confirm.take() {
+                    self.send_signal(state.pid, state.force);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.confirm = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn send_signal(&mut self, pid: u32, force: bool) {
+        let (sig, name) = if force {
+            (libc::SIGKILL, "SIGKILL")
+        } else {
+            (libc::SIGTERM, "SIGTERM")
+        };
+        let result = unsafe { libc::kill(pid as libc::pid_t, sig) };
+        if result == 0 {
+            self.status = Some((format!("sent {name} to pid {pid}"), Instant::now()));
+        } else {
+            let err = std::io::Error::last_os_error();
+            self.status = Some((
+                format!("cannot send {name} to pid {pid}: {err}"),
+                Instant::now(),
+            ));
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -819,12 +987,19 @@ impl App {
             self.handle_input(key);
             return false;
         }
+        // Ctrl+C always quits, even inside a text prompt-free view. Raw mode turns
+        // it into a key event, so it must be handled explicitly.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return true;
+        }
+        // An open kill/stop prompt takes every key until it is answered.
+        if self.confirm.is_some() {
+            self.handle_confirm(key);
+            return false;
+        }
         if self.dashboard_override.is_some() {
             match key.code {
-                KeyCode::Esc => {
-                    self.clear_dashboard_filter();
-                    return false;
-                }
+                KeyCode::Esc => return true,
                 KeyCode::Tab | KeyCode::BackTab => return false,
                 KeyCode::Char(c) if c.is_ascii_digit() => return false,
                 _ => {}
@@ -836,14 +1011,26 @@ impl App {
                     self.sort_key = self.sort_key.next();
                     self.sort_desc = self.sort_key.default_desc();
                     self.proc_selected = 0;
+                    self.proc_order_dirty = true;
                     return false;
                 }
                 KeyCode::Char('r') => {
                     self.sort_desc = !self.sort_desc;
+                    self.proc_order_dirty = true;
                     return false;
                 }
                 KeyCode::Char('/') => {
                     self.open_input(Field::Filter);
+                    return false;
+                }
+                // k kills the selected process outright, t stops it gracefully;
+                // both ask for confirmation first (see ask_signal).
+                KeyCode::Char('k') => {
+                    self.ask_signal(true);
+                    return false;
+                }
+                KeyCode::Char('t') => {
+                    self.ask_signal(false);
                     return false;
                 }
                 KeyCode::Up => {
@@ -870,7 +1057,19 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Char('q') => return true,
+            // q hides the monitor so it keeps sampling in the taskbar; the
+            // Ctrl+Shift+Esc shortcut (ct2mon-launch) raises it again. Q and
+            // Ctrl+C still quit.
+            KeyCode::Char('q') => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return true;
+                }
+                self.minimize_window();
+                return false;
+            }
+            KeyCode::Char('Q') => return true,
+            // Esc closes the monitor outright; an open prompt still uses it to cancel.
+            KeyCode::Esc => return true,
             KeyCode::Tab => {
                 self.tab = match self.tab {
                     Tab::Dashboard => Tab::Requests,
@@ -956,6 +1155,7 @@ impl App {
                 self.status = Some((format!("source mode: {mode}"), Instant::now()));
             }
             KeyCode::Char('o') => self.open_input(Field::Probe),
+            KeyCode::Char('P') => self.open_input(Field::Proc),
             KeyCode::Char('M') => self.open_input(Field::Model),
             KeyCode::Char('x') => self.toggle_proxy(),
             KeyCode::Char('X') => self.open_input(Field::ProxyListen),
@@ -1016,6 +1216,7 @@ impl App {
             Field::Name => self.config.backends[index].name.clone(),
             Field::Model => self.config.backends[index].model.clone(),
             Field::Poll => self.config.poll_ms.to_string(),
+            Field::Proc => self.config.proc_ms.to_string(),
             Field::Probe => self.config.probe_ms.to_string(),
             Field::ProxyListen => self.config.proxy.listen.clone(),
             Field::Filter => self.filter.clone(),
@@ -1095,6 +1296,7 @@ impl App {
         if field == Field::Filter {
             self.filter = value;
             self.proc_selected = 0;
+            self.proc_order_dirty = true;
             return;
         }
         if field == Field::Poll {
@@ -1102,6 +1304,18 @@ impl App {
                 self.config.poll_ms = ms.clamp(200, 10_000);
                 self.config.save();
                 self.update_target();
+            }
+            return;
+        }
+        if field == Field::Proc {
+            if let Ok(ms) = value.parse::<u64>() {
+                self.config.proc_ms = ms.clamp(1_000, 15_000);
+                self.proc_cadence.store(self.config.proc_ms, AtomicOrdering::Relaxed);
+                self.config.save();
+                self.status = Some((
+                    format!("process page every {} ms", self.config.proc_ms),
+                    Instant::now(),
+                ));
             }
             return;
         }
@@ -1133,7 +1347,7 @@ impl App {
             Field::Key => self.config.backends[index].api_key = value,
             Field::Name => self.config.backends[index].name = value,
             Field::Model => self.config.backends[index].model = value,
-            Field::Poll | Field::Probe | Field::ProxyListen | Field::Filter => {}
+            Field::Poll | Field::Proc | Field::Probe | Field::ProxyListen | Field::Filter => {}
         }
         self.config.save();
         self.reset_view();

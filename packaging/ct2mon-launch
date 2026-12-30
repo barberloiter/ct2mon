@@ -1,4 +1,7 @@
 #!/bin/sh
+# ct2mon-launch: start ct2mon in a terminal, or raise its window if it is already
+# running. The Ctrl+Shift+Esc desktop shortcut runs this launcher, so pressing the
+# shortcut brings the existing monitor to the front instead of opening a new one.
 set -eu
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -7,21 +10,204 @@ if [ ! -x "$APP" ]; then
     APP="ct2mon"
 fi
 
-if [ -t 0 ] && [ -t 1 ]; then
-    exec "$APP"
-fi
+# Title ct2mon gives its terminal window (see src/main.rs). The window belongs to
+# the terminal emulator process, not to ct2mon, so the window is matched by the
+# process ancestry of the running monitor first, and by this title as a fallback
+# (konsole captions a window "dir : <program> — Konsole").
+TITLE="ct2mon"
 
-if [ -n "${TERMINAL:-}" ]; then
-    exec ${TERMINAL} -e "$APP"
-fi
+lock_path() {
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        printf '%s/ct2mon.lock' "$XDG_RUNTIME_DIR"
+    else
+        cache=${XDG_CACHE_HOME:-$HOME/.cache}
+        printf '%s/ct2mon/ct2mon.lock' "$cache"
+    fi
+}
 
-for term in konsole gnome-terminal xfce4-terminal tilix kitty alacritty x-terminal-emulator xterm; do
-    command -v "$term" >/dev/null 2>&1 || continue
-    case "$term" in
+lock_pid() {
+    lock=$(lock_path)
+    [ -f "$lock" ] || return 1
+    pid=$(cat "$lock" 2>/dev/null || true)
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    # A stale lock file can outlive its process; make sure the pid still belongs
+    # to a ct2mon binary before treating the monitor as running.
+    exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+    case "$exe" in
+        */ct2mon) ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$pid"
+}
+
+# The pid and its ancestors, nearest first, space separated. The terminal window
+# is owned by the terminal emulator, which is the pid's parent (or an ancestor).
+process_ancestry() {
+    pid=$1
+    steps=0
+    out=""
+    while [ "$pid" -gt 1 ] && [ "$steps" -lt 12 ]; do
+        [ -r "/proc/${pid}/stat" ] || break
+        out="${out} ${pid}"
+        ppid=$(sed 's/.*) //' "/proc/${pid}/stat" 2>/dev/null | awk '{print $2}')
+        case "$ppid" in
+            ''|*[!0-9]*) break ;;
+        esac
+        [ "$ppid" -ge "$pid" ] && break
+        pid=$ppid
+        steps=$((steps + 1))
+    done
+    printf '%s' "$out"
+}
+
+# Bring the running monitor's window to the front. Returns 0 on success.
+raise_window() {
+    pid=$1
+    anc=$(process_ancestry "$pid")
+
+    # kdotool is an xdotool clone for KDE Plasma; use it when installed.
+    if command -v kdotool >/dev/null 2>&1; then
+        for candidate in $anc; do
+            wid=$(kdotool search --pid "$candidate" 2>/dev/null | head -1 || true)
+            if [ -n "$wid" ]; then
+                kdotool windowactivate "$wid" >/dev/null 2>&1 && return 0
+            fi
+        done
+        wid=$(kdotool search --name "$TITLE" 2>/dev/null | head -1 || true)
+        if [ -n "$wid" ]; then
+            kdotool windowactivate "$wid" >/dev/null 2>&1 && return 0
+        fi
+    fi
+
+    # X11 session: wmctrl lists window pids, xdotool can search by pid or name.
+    if [ -n "${DISPLAY:-}" ] && command -v wmctrl >/dev/null 2>&1; then
+        for candidate in $anc; do
+            wid=$(wmctrl -lp 2>/dev/null | awk -v p="$candidate" '$3 == p {print $1; exit}' || true)
+            if [ -n "$wid" ]; then
+                wmctrl -i -a "$wid" >/dev/null 2>&1 && return 0
+            fi
+        done
+        wid=$(wmctrl -l 2>/dev/null | grep -F -- "$TITLE" | awk '{print $1; exit}' || true)
+        if [ -n "$wid" ]; then
+            wmctrl -i -a "$wid" >/dev/null 2>&1 && return 0
+        fi
+    fi
+    if [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null 2>&1; then
+        for candidate in $anc; do
+            wid=$(xdotool search --pid "$candidate" 2>/dev/null | head -1 || true)
+            if [ -n "$wid" ]; then
+                xdotool windowactivate "$wid" >/dev/null 2>&1 && return 0
+            fi
+        done
+        wid=$(xdotool search --name "$TITLE" 2>/dev/null | head -1 || true)
+        if [ -n "$wid" ]; then
+            xdotool windowactivate "$wid" >/dev/null 2>&1 && return 0
+        fi
+    fi
+
+    # Wayland on KDE Plasma: drive KWin through its scripting D-Bus interface, which
+    # needs no packages beyond Plasma. Loaded scripts only run when asked to.
+    if command -v dbus-send >/dev/null 2>&1 && \
+        dbus-send --session --print-reply --dest=org.kde.KWin / org.freedesktop.DBus.Introspectable.Introspect >/dev/null 2>&1; then
+        pids=$(printf '%s' "$anc" | tr ' ' ',')
+        script=$(mktemp "${TMPDIR:-/tmp}/ct2mon-raise.XXXXXX.js")
+        cat >"$script" <<EOF
+var pids = [$pids];
+var title = "$TITLE";
+var all = workspace.windowList();
+var win = null;
+for (var i = 0; i < all.length; i++) {
+    if (pids.indexOf(all[i].pid) >= 0) { win = all[i]; break; }
+}
+if (!win) {
+    var re = new RegExp("(^|: )" + title + "( —|\$)");
+    for (var j = 0; j < all.length; j++) {
+        if (re.test(all[j].caption)) { win = all[j]; break; }
+    }
+}
+if (win) {
+    win.minimized = false;
+    workspace.raiseWindow(win);
+    workspace.activeWindow = win;
+}
+EOF
+        plugin=$(printf 'ct2mon-raise-%s' "$$" | tr -c 'A-Za-z0-9-' '_')
+        id=$(dbus-send --session --print-reply --dest=org.kde.KWin /Scripting \
+            org.kde.kwin.Scripting.loadScript string:"$script" string:"$plugin" \
+            2>/dev/null | awk '/int32/ {print $NF; exit}')
+        if [ -n "$id" ]; then
+            dbus-send --session --print-reply --dest=org.kde.KWin "/Scripting/Script$id" \
+                org.kde.kwin.Script.run >/dev/null 2>&1 || true
+            dbus-send --session --print-reply --dest=org.kde.KWin /Scripting \
+                org.kde.kwin.Scripting.unloadScript string:"$plugin" >/dev/null 2>&1 || true
+            rm -f "$script"
+            return 0
+        fi
+        rm -f "$script"
+    fi
+
+    return 1
+}
+
+# Run "$APP" in the given terminal emulator, using the arguments that terminal
+# understands. No profile, color scheme or other appearance option is passed,
+# so the terminal always keeps its own default configuration.
+run_in_terminal() {
+    term=$1
+    # Resolve symlinks so x-terminal-emulator is matched by the terminal it
+    # points at (kitty on this machine), not by the alternative's own name.
+    real=$term
+    if [ -L "$term" ]; then
+        real=$(readlink -f -- "$term" 2>/dev/null || printf '%s' "$term")
+    fi
+    name=${real##*/}
+    case "$name" in
         gnome-terminal) exec "$term" -- "$APP" ;;
+        # kitty runs its program as a plain argument; it has no -e option.
+        kitty) exec "$term" "$APP" ;;
         *) exec "$term" -e "$APP" ;;
     esac
-done
+}
 
-echo "ct2mon-launch: no terminal emulator found" >&2
-exit 1
+launch_terminal() {
+    # 1. $TERMINAL when the desktop environment sets it.
+    if [ -n "${TERMINAL:-}" ]; then
+        if path=$(command -v -- "$TERMINAL" 2>/dev/null); then
+            run_in_terminal "$path"
+        fi
+    fi
+    # 2. The system default terminal: the x-terminal-emulator alternative
+    #    (Debian/Ubuntu; resolves to kitty here).
+    if path=$(command -v x-terminal-emulator 2>/dev/null); then
+        run_in_terminal "$path"
+    fi
+    # 3. Fallback: the first common terminal emulator that is installed.
+    for term in kitty konsole gnome-terminal xfce4-terminal tilix alacritty xterm; do
+        if path=$(command -v "$term" 2>/dev/null); then
+            run_in_terminal "$path"
+        fi
+    done
+    echo "ct2mon-launch: no terminal emulator found" >&2
+    exit 1
+}
+
+# Running interactively in a terminal: just exec the app. It enforces the single
+# instance itself and prints a clear message if another monitor is already up.
+if [ -t 0 ] && [ -t 1 ]; then
+    exec "$APP" "$@"
+fi
+
+# Detached (the desktop shortcut): reuse the running instance when there is one.
+if pid=$(lock_pid); then
+    raise_window "$pid" && exit 0
+    # A monitor is running but its window could not be raised (no window-management
+    # route available). Starting a second monitor would only compete for the same
+    # data sources, so stop here instead.
+    echo "ct2mon-launch: a monitor is already running but its window could not be raised." >&2
+    exit 0
+fi
+
+launch_terminal

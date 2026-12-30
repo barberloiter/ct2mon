@@ -36,10 +36,13 @@ built-in reverse proxy that counts the `usage` of real traffic (see
   with `est.`.
 - **System** — per-GPU summary (busy, VRAM, temperature, power) and a process
   table with per-process CPU, memory, RSS, GPU usage, network rate and disk I/O.
-  Sort by any column, reverse the order and filter by command or user.
+  Sort by any column, reverse the order, filter by command or user, and kill
+  (`k`, SIGKILL) or stop (`t`, SIGTERM) the selected process after a
+  confirmation prompt. The table is refreshed every 3 seconds by default
+  (`proc_ms`).
 - **Settings** — manage multiple backends (name, URL, API key, rate source, probe
-  model), switch the active one and change the polling and probe intervals.
-  Defaults are persisted to the config file.
+  model), switch the active one and change the polling, process page and probe
+  intervals. Defaults are persisted to the config file.
 - **CSV export** — write the samples collected in this session to
   `~/ct2mon-<unix-timestamp>.csv`.
 
@@ -88,6 +91,32 @@ chmod +x ct2mon-<version>-x86_64.AppImage   # any distro
 
 Or install from a checkout with `install.sh`:
 
+```sh
+cd packaging && ./install.sh              # installs into ~/.local for this user
+./install.sh --system                     # system-wide into /usr/local (sudo)
+./install.sh --uninstall                  # remove again
+```
+
+### Ctrl+Shift+Esc
+
+The packaged desktop entry (`ct2mon.desktop`) registers `Ctrl+Shift+Esc` as a
+KDE global shortcut that runs `ct2mon-launch`. Only one monitor runs at a time:
+`ct2mon` holds a lock in `$XDG_RUNTIME_DIR/ct2mon.lock`, so when the shortcut is
+pressed while the monitor is already open, the launcher raises that window to the
+front instead of opening a second terminal. Without a running instance the
+shortcut starts one in the **system default terminal**: `$TERMINAL` when the
+desktop sets it, otherwise the `x-terminal-emulator` alternative (kitty on
+this machine), otherwise the first common terminal emulator found. The
+terminal is launched with its own default configuration — no profile, color
+scheme or other appearance overrides are applied.
+
+Raising works through `kdotool` when installed, `wmctrl`/`xdotool` on an X11
+session, and otherwise through KWin's scripting D-Bus interface, which needs no
+extra packages on KDE Plasma.
+
+`ct2mon` itself refuses to start a second instance and prints the pid holding the
+lock. Pass `--allow-multiple` to run several monitors on purpose.
+
 ## Usage
 
 ```sh
@@ -107,14 +136,15 @@ If the binary is installed or symlinked as `mon`, the same commands work as
 
 CLI selectors are a temporary override for that run and are never written back
 to the config. Unknown selectors exit with status 2 before the TUI starts.
-`Esc` inside a CLI-selected view restores the full dashboard.
 
 | Key | Action |
 | --- | --- |
 | `1`–`4` / `Tab` / `Shift+Tab` | Switch page (Dashboard, Requests, System, Settings) |
 | `s` | Pause/resume polling (Dashboard, Requests, Settings) |
 | `e` | Export collected samples to `~/ct2mon-<ts>.csv` |
-| `q` | Quit |
+| `q` | Minimize the window (sampling continues; the `Ctrl+Shift+Esc` shortcut raises it again) |
+| `Esc` | Close the monitor (an open prompt still cancels on `Esc`) |
+| `Q` / `Ctrl+C` | Quit |
 
 On the **System** page:
 
@@ -124,6 +154,8 @@ On the **System** page:
 | `r` | Reverse the sort order |
 | `/` | Filter processes by command or user |
 | `↑` / `↓`, `PgUp` / `PgDn` | Move the selection |
+| `k` | Kill the selected process (SIGKILL, asks to confirm) |
+| `t` | Stop the selected process (SIGTERM, asks to confirm) |
 
 On the **Settings** page:
 
@@ -212,6 +244,7 @@ Example:
 | `backends[].model` | Model name used by probe requests. Empty means the first id reported by `GET /v1/models`. |
 | `active` | Index of the active backend in `backends`. |
 | `poll_ms` | Polling interval in milliseconds. Values below 200 are clamped to 200; the Settings page limits input to 200–10000. |
+| `proc_ms` | Refresh interval of the process table on the System page, clamped to 1000–15000 (default 3000). |
 | `probe_ms` | Interval between probe requests, clamped to 2000–120000. Only used in `probe` mode. |
 | `probe_tokens` | Tokens each probe request generates, clamped to 16–512. |
 | `dashboard.modules` | Ordered list of dashboard modules. Graph ids: `memory-graph`, `swap-graph`, `disk-graph`, `cpu-graph`, `gpu0-graph`, `gpu1-graph`, `gpu2-graph`; token ids: `token-txt`, `token-graph`; text ids: `memory-txt`, `network-txt`, `disk-txt`, `cpu-txt`, `gpu-txt`, `top-txt`. Unknown ids are ignored. An explicit empty list hides every module. Ignored when `dashboard.rows` is present. |

@@ -2,24 +2,29 @@ mod api;
 mod app;
 mod capture;
 mod config;
+mod instance;
 mod metrics;
 mod module;
 mod proc;
 mod proxy;
 mod system;
 mod ui;
+mod wm;
 
 use std::io;
 
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
+use wm::TERMINAL_TITLE;
+
 fn main() -> io::Result<()> {
     let mut selectors = Vec::new();
+    let mut allow_multiple = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -34,6 +39,7 @@ fn main() -> io::Result<()> {
                 print_modules();
                 return Ok(());
             }
+            "--allow-multiple" => allow_multiple = true,
             other if other.starts_with('-') => {
                 eprintln!("unknown argument: {other}\n");
                 print_help();
@@ -52,9 +58,33 @@ fn main() -> io::Result<()> {
         }
     };
 
+    // Only one monitor instance runs at a time: a second launch says so and exits,
+    // which is what lets the Ctrl+Shift+Esc shortcut raise the window instead of
+    // opening a competing monitor. `--allow-multiple` opts out.
+    let _instance = if allow_multiple {
+        None
+    } else {
+        match instance::acquire()? {
+            instance::Acquire::Acquired(lock) => Some(lock),
+            instance::Acquire::AlreadyRunning { pid, path } => {
+                let holder = match pid {
+                    Some(pid) => format!("pid {pid}"),
+                    None => "another process".to_string(),
+                };
+                eprintln!("ct2mon is already running ({holder}).");
+                eprintln!("Its window is already open; run ct2mon --allow-multiple to start a second one.");
+                eprintln!("lock: {}", path.display());
+                std::process::exit(1);
+            }
+        }
+    };
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Name the window so the desktop launcher can find and raise it (see
+    // packaging/ct2mon-launch) instead of opening a second terminal.
+    execute!(stdout, SetTitle(TERMINAL_TITLE))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -92,6 +122,7 @@ fn print_help() {
     println!("  -h, --help          show this help");
     println!("  -V, --version       show the version");
     println!("      --list-modules  list module ids, families and views");
+    println!("      --allow-multiple  start even when another ct2mon instance is running");
     println!();
     println!("Selectors (case-insensitive):");
     println!("  cpu                 CPU graph + CPU text");
@@ -106,14 +137,21 @@ fn print_help() {
     println!("  1-4 / Tab   switch pages");
     println!("  s           pause/resume polling (on Dashboard/Settings)");
     println!("  e           export the last 60 samples to ~/ct2mon-<ts>.csv");
-    println!("  q           quit");
-    println!("  Esc         leave a CLI module selection and show the full dashboard");
+    println!("  q           minimize the window (sampling continues)");
+    println!("  Q / Ctrl+C  quit");
+    println!("  Esc         close the monitor (an open prompt still cancels on Esc)");
+    println!();
+    println!("System page keys:");
+    println!("  s / r / /   cycle the sort column / reverse the order / filter");
+    println!("  k           kill the selected process (SIGKILL, asks to confirm)");
+    println!("  t           stop the selected process (SIGTERM, asks to confirm)");
     println!();
     println!("Settings page keys:");
     println!("  up/down     select a backend, Enter activates it");
     println!("  a / d       add / delete a backend");
     println!("  u / k / n   edit URL / API key / name");
     println!("  p           polling interval in ms (200-10000)");
+    println!("  P           process page refresh interval in ms (1000-15000, default 3000)");
     println!("  m           cycle the rate source: auto -> stats -> metrics -> probe");
     println!("  M           model name used by the speed probe");
     println!("  o           probe interval in ms (2000-120000)");

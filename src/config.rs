@@ -255,6 +255,10 @@ pub struct Config {
     pub backends: Vec<Backend>,
     pub active: usize,
     pub poll_ms: u64,
+    /// Refresh interval of the process (System) page in milliseconds. Clamped to
+    /// 1000-15000.
+    #[serde(default = "default_proc_ms")]
+    pub proc_ms: u64,
     /// Interval between active speed probes, used only when a backend exposes
     /// no usage counters. Clamped to 2000-120000.
     #[serde(default = "default_probe_ms")]
@@ -287,6 +291,7 @@ backends[]  one entry per translation backend:
 
 active          index into backends[] of the backend currently in use
 poll_ms         UI refresh interval in ms (200-10000)
+proc_ms         process page sampling interval in ms (1000-15000)
 probe_ms        interval between speed probes in ms (2000-120000)
 probe_tokens    tokens generated per probe (16-512)
 
@@ -317,6 +322,10 @@ proxy  built-in reverse proxy for servers that export no usage:
   include_usage  add stream_options.include_usage for exact streaming counts
 
 See `ct2mon --help` for CLI selectors (ct2mon cpu, ct2mon token, ...).
+
+Only one monitor runs at a time: a second launch exits and says which pid holds it,
+so the Ctrl+Shift+Esc shortcut raises the open window instead of starting a rival
+monitor. Pass --allow-multiple to run several instances on purpose.
 "#;
 
 fn default_usage() -> String {
@@ -325,6 +334,10 @@ fn default_usage() -> String {
 
 fn default_probe_ms() -> u64 {
     10_000
+}
+
+fn default_proc_ms() -> u64 {
+    3_000
 }
 
 fn default_probe_tokens() -> u64 {
@@ -343,6 +356,7 @@ impl Default for Config {
             }],
             active: 0,
             poll_ms: 1000,
+            proc_ms: default_proc_ms(),
             probe_ms: default_probe_ms(),
             probe_tokens: default_probe_tokens(),
             dashboard: DashboardConfig::default(),
@@ -369,6 +383,7 @@ impl Config {
                 cfg.sanitize();
                 if !text.contains("\"dashboard\"")
                     || !text.contains("\"proxy\"")
+                    || !text.contains("\"proc_ms\"")
                     || (!text.contains("\"modules\"") && !text.contains("\"rows\""))
                     || !text.contains("\"usage\"")
                 {
@@ -382,6 +397,7 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         self.poll_ms = self.poll_ms.clamp(200, 10_000);
+        self.proc_ms = self.proc_ms.clamp(1_000, 15_000);
         self.probe_ms = self.probe_ms.clamp(2_000, 120_000);
         self.probe_tokens = self.probe_tokens.clamp(16, 512);
         self.dashboard.sanitize();

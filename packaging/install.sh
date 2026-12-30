@@ -77,24 +77,56 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
-[ -x "${SCRIPT_DIR}/ct2mon" ] || {
-    echo "ct2mon binary not found next to install.sh." >&2
-    exit 1
+# Accept either layout: the staged directory produced by build-packages.sh
+# (binary and share/ next to install.sh) or a source checkout, where the binary
+# lives in target/release and the desktop entry and icon sit beside install.sh.
+find_file() {
+    for candidate in "$@"; do
+        if [ -e "${candidate}" ]; then
+            printf '%s' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
 }
 
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+BINARY="$(find_file "${SCRIPT_DIR}/ct2mon" "${REPO_DIR}/target/release/ct2mon" \
+    "${REPO_DIR}/target/debug/ct2mon" || true)"
+if [ -z "${BINARY}" ]; then
+    echo "ct2mon binary not found. Run build-packages.sh or cargo build --release first." >&2
+    exit 1
+fi
+
+DESKTOP="$(find_file "${SCRIPT_DIR}/share/applications/ct2mon.desktop" \
+    "${SCRIPT_DIR}/ct2mon.desktop" || true)"
+ICON="$(find_file "${SCRIPT_DIR}/share/icons/hicolor/scalable/apps/ct2mon.svg" \
+    "${SCRIPT_DIR}/ct2mon.svg" || true)"
+LAUNCHER="$(find_file "${SCRIPT_DIR}/ct2mon-launch" || true)"
+CONFIG_EXAMPLE="$(find_file "${SCRIPT_DIR}/config.example.json" || true)"
+
 install -d "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
-install -m 755 "${SCRIPT_DIR}/ct2mon" "${BIN_DIR}/ct2mon"
-install -m 755 "${SCRIPT_DIR}/ct2mon-launch" "${BIN_DIR}/ct2mon-launch"
-install -m 644 "${SCRIPT_DIR}/share/applications/ct2mon.desktop" "${APP_DIR}/ct2mon.desktop"
-install -m 644 "${SCRIPT_DIR}/share/icons/hicolor/scalable/apps/ct2mon.svg" "${ICON_DIR}/ct2mon.svg"
+install -m 755 "${BINARY}" "${BIN_DIR}/ct2mon"
+if [ -n "${LAUNCHER}" ]; then
+    install -m 755 "${LAUNCHER}" "${BIN_DIR}/ct2mon-launch"
+fi
+if [ -n "${DESKTOP}" ]; then
+    install -m 644 "${DESKTOP}" "${APP_DIR}/ct2mon.desktop"
+fi
+if [ -n "${ICON}" ]; then
+    install -m 644 "${ICON}" "${ICON_DIR}/ct2mon.svg"
+fi
 
 # Make the desktop launcher work even when ~/.local/bin is not on the session PATH.
-sed -i "s|^Exec=.*|Exec=${BIN_DIR}/ct2mon-launch|" "${APP_DIR}/ct2mon.desktop"
+if [ -n "${DESKTOP}" ]; then
+    sed -i "s|^Exec=.*|Exec=${BIN_DIR}/ct2mon-launch|" "${APP_DIR}/ct2mon.desktop"
+fi
 
 if [ -n "${HOME:-}" ] && [ "${HOME}" != "/root" ]; then
     install -d "${CONFIG_DIR}"
-    if [ ! -f "${CONFIG_FILE}" ]; then
-        install -m 600 "${SCRIPT_DIR}/config.example.json" "${CONFIG_FILE}"
+    if [ ! -f "${CONFIG_FILE}" ] && [ -n "${CONFIG_EXAMPLE}" ]; then
+        install -m 600 "${CONFIG_EXAMPLE}" "${CONFIG_FILE}"
         echo "Created default config: ${CONFIG_FILE}"
     fi
 fi

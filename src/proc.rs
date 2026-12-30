@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct ProcInfo {
@@ -27,6 +27,35 @@ struct Prev {
     gpu_ns: [u64; 3],
 }
 
+/// Cached uid of one pid, with the process start time that proves the pid
+/// was not reused. `/proc/<pid>/status` is re-read only when the entry is
+/// new or older than `UID_TTL`, which keeps the per-sample scan cheap.
+#[derive(Clone, Copy)]
+struct UidCache {
+    start_ticks: u64,
+    uid: u32,
+    checked_at: Instant,
+}
+
+/// Cached answer to "which fds of this pid point at a GPU device", with the
+/// start time that proves the pid was not reused. The fd scan is the most
+/// expensive part of a sample, so the verdict is reused until it ages out
+/// (`GPU_SCAN_TTL`) and only the listed fds are read for engine counters.
+#[derive(Clone)]
+struct GpuCache {
+    start_ticks: u64,
+    /// This pid's `/dev/dri` and `/dev/kfd` descriptor numbers; empty when
+    /// the pid holds none. `None` means the verdict itself is unknown.
+    fds: Option<Vec<u32>>,
+    checked_at: Instant,
+}
+
+/// How long a cached uid stays trusted (a process may change uid via setuid).
+const UID_TTL: Duration = Duration::from_secs(30);
+/// How long a cached GPU fd verdict stays trusted. A process that starts
+/// using the GPU is picked up on the next re-scan, at most this late.
+const GPU_SCAN_TTL: Duration = Duration::from_secs(5);
+
 pub struct ProcSampler {
     prev: HashMap<u32, Prev>,
     prev_at: Instant,
@@ -37,7 +66,10 @@ pub struct ProcSampler {
     pci_cards: Vec<(usize, String)>,
     pci_at: Option<Instant>,
     uid_names: HashMap<u32, String>,
+    uids: HashMap<u32, UidCache>,
+    gpu: HashMap<u32, GpuCache>,
     mem_total_mb: u64,
+    mem_total_at: Option<Instant>,
 }
 
 impl ProcSampler {
@@ -52,7 +84,10 @@ impl ProcSampler {
             pci_cards: Vec::new(),
             pci_at: None,
             uid_names: load_uid_names(),
+            uids: HashMap::new(),
+            gpu: HashMap::new(),
             mem_total_mb: read_mem_total_mb(),
+            mem_total_at: Some(Instant::now()),
         }
     }
 
@@ -60,9 +95,20 @@ impl ProcSampler {
         let now = Instant::now();
         let elapsed = now.duration_since(self.prev_at).as_secs_f64().max(0.2);
         self.prev_at = now;
-        self.mem_total_mb = read_mem_total_mb();
+        // MemTotal does not change in practice; re-read it at most once a
+        // minute instead of on every sample.
+        if self
+            .mem_total_at
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true)
+        {
+            self.mem_total_mb = read_mem_total_mb();
+            self.mem_total_at = Some(now);
+        }
         self.refresh_pci_cards();
 
+        // `ss -tinp` is the most expensive part of a sample, so it never runs more
+        // often than this regardless of how short `proc_ms` is set.
         let net_elapsed = now.duration_since(self.prev_net_at).as_secs_f64();
         if net_elapsed >= 1.8 {
             self.net_totals = sample_net_totals();
@@ -81,7 +127,7 @@ impl ProcSampler {
 
         let uptime = read_uptime();
         let mut list = Vec::new();
-        let mut seen = Vec::new();
+        let mut seen = HashSet::with_capacity(512);
 
         if let Ok(entries) = fs::read_dir("/proc") {
             for entry in entries.flatten() {
@@ -94,7 +140,7 @@ impl ProcSampler {
                 let Some((state, ticks, starttime, rss_kb)) = read_stat(pid) else {
                     continue;
                 };
-                let uid = read_uid(pid).unwrap_or(0);
+                let uid = self.uid_of(pid, starttime);
                 let user = self
                     .uid_names
                     .get(&uid)
@@ -122,7 +168,13 @@ impl ProcSampler {
                     0.0
                 };
 
-                let (gpu_ns, gpu_seen) = read_gpu_usage(pid, &self.pci_cards);
+                // Disjoint field borrows: the GPU cache is mutable state,
+                // the PCI card list is read-only here.
+                let (gpu_ns, gpu_seen) = {
+                    let gpu = &mut self.gpu;
+                    let cards = &self.pci_cards;
+                    read_gpu_usage(gpu, pid, starttime, cards)
+                };
                 let mut gpu_pct = [None; 3];
                 for index in 0..3 {
                     if gpu_seen[index] {
@@ -146,7 +198,7 @@ impl ProcSampler {
                         gpu_ns,
                     },
                 );
-                seen.push(pid);
+                seen.insert(pid);
 
                 let mem_pct = if self.mem_total_mb > 0 {
                     rss_kb as f64 / 1024.0 / self.mem_total_mb as f64 * 100.0
@@ -182,7 +234,29 @@ impl ProcSampler {
         }
 
         self.prev.retain(|pid, _| seen.contains(pid));
+        self.uids.retain(|pid, _| seen.contains(pid));
+        self.gpu.retain(|pid, _| seen.contains(pid));
         list
+    }
+
+    /// Cached uid lookup: `/proc/<pid>/status` is re-read only when the pid
+    /// is new (its start time changed) or the cached entry aged out.
+    fn uid_of(&mut self, pid: u32, starttime: u64) -> u32 {
+        if let Some(entry) = self.uids.get(&pid) {
+            if entry.start_ticks == starttime && entry.checked_at.elapsed() < UID_TTL {
+                return entry.uid;
+            }
+        }
+        let uid = read_uid(pid).unwrap_or(0);
+        self.uids.insert(
+            pid,
+            UidCache {
+                start_ticks: starttime,
+                uid,
+                checked_at: Instant::now(),
+            },
+        );
+        uid
     }
 
     fn refresh_pci_cards(&mut self) {
@@ -297,29 +371,49 @@ fn load_uid_names() -> HashMap<u32, String> {
     names
 }
 
-fn read_gpu_usage(pid: u32, cards: &[(usize, String)]) -> ([u64; 3], [bool; 3]) {
+/// GPU engine time of one pid, in nanoseconds per card. The fd scan that
+/// finds `/dev/dri` and `/dev/kfd` descriptors is cached per pid
+/// (`GPU_SCAN_TTL`), and only those descriptors are read for engine counters
+/// instead of every fdinfo file of the process.
+fn read_gpu_usage(
+    cache: &mut HashMap<u32, GpuCache>,
+    pid: u32,
+    starttime: u64,
+    cards: &[(usize, String)],
+) -> ([u64; 3], [bool; 3]) {
     let mut sums = [0u64; 3];
     let mut seen = [false; 3];
-    let mut has_drm = false;
-    if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
-        for entry in fds.flatten() {
-            if let Ok(target) = fs::read_link(entry.path()) {
-                let target = target.to_string_lossy();
-                if target.contains("/dev/dri/") || target.contains("/dev/kfd") {
-                    has_drm = true;
-                    break;
-                }
+
+    let cached = cache
+        .get(&pid)
+        .filter(|entry| {
+            entry.start_ticks == starttime && entry.checked_at.elapsed() < GPU_SCAN_TTL
+        })
+        .map(|entry| entry.fds.clone());
+    let drm_fds: Vec<u32> = match cached {
+        // Fresh verdict: use it. An empty list means no GPU descriptors.
+        Some(fds) => fds.unwrap_or_default(),
+        None => match scan_drm_fds(pid) {
+            Some(fds) => {
+                cache.insert(
+                    pid,
+                    GpuCache {
+                        start_ticks: starttime,
+                        fds: Some(fds.clone()),
+                        checked_at: Instant::now(),
+                    },
+                );
+                fds
             }
-        }
-    }
-    if !has_drm {
-        return (sums, seen);
-    }
-    let Ok(infos) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
-        return (sums, seen);
+            // The fd directory could not be read (the pid is gone): no verdict.
+            None => return (sums, seen),
+        },
     };
-    for entry in infos.flatten() {
-        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+
+    for fd in drm_fds {
+        let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else {
+            continue;
+        };
         let pdev = text
             .lines()
             .find_map(|line| line.strip_prefix("drm-pdev:"))
@@ -344,6 +438,25 @@ fn read_gpu_usage(pid: u32, cards: &[(usize, String)]) -> ([u64; 3], [bool; 3]) 
         }
     }
     (sums, seen)
+}
+
+/// fd numbers of this pid's `/dev/dri` and `/dev/kfd` descriptors, or `None`
+/// when the fd directory could not be read.
+fn scan_drm_fds(pid: u32) -> Option<Vec<u32>> {
+    let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut drm = Vec::new();
+    for entry in fds.flatten() {
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = target.to_string_lossy();
+        if target.contains("/dev/dri/") || target.contains("/dev/kfd") {
+            if let Ok(fd) = entry.file_name().to_string_lossy().parse::<u32>() {
+                drm.push(fd);
+            }
+        }
+    }
+    Some(drm)
 }
 
 fn sample_net_totals() -> HashMap<u32, u64> {

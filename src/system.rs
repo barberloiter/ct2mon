@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuInfo {
@@ -68,6 +68,9 @@ pub struct SystemSampler {
     port: Option<u16>,
     addrs: Vec<(String, String)>,
     addrs_at: Option<Instant>,
+    /// When the last "no server process found" search happened. Re-probing
+    /// costs a full /proc fd scan, so failures back off for a few seconds.
+    scan_failed_at: Option<Instant>,
 }
 
 impl SystemSampler {
@@ -82,6 +85,7 @@ impl SystemSampler {
             port: None,
             addrs: Vec::new(),
             addrs_at: None,
+            scan_failed_at: None,
         }
     }
 
@@ -91,6 +95,9 @@ impl SystemSampler {
             self.port = port;
             self.pid = None;
             self.prev_proc_ticks = None;
+            // A new backend deserves an immediate search, not the failure
+            // back-off of the previous one.
+            self.scan_failed_at = None;
         }
     }
 
@@ -205,15 +212,24 @@ impl SystemSampler {
         }
     }
 
-    fn find_service_pid(&self, port: Option<u16>) -> Option<u32> {
+    fn find_service_pid(&mut self, port: Option<u16>) -> Option<u32> {
         if let Some(pid) = self.pid {
             if Path::new(&format!("/proc/{pid}")).exists() {
                 return Some(pid);
             }
         }
+        // Finding the server costs a full /proc fd scan, so a backend that
+        // is down is only re-searched every few seconds instead of every
+        // sample.
+        if let Some(at) = self.scan_failed_at {
+            if at.elapsed() < Duration::from_secs(3) {
+                return None;
+            }
+        }
         // A process listening on the backend port is the server to attribute.
         if let Some(port) = port {
             if let Some(pid) = find_listening_pid(port) {
+                self.scan_failed_at = None;
                 return Some(pid);
             }
         }
@@ -227,10 +243,12 @@ impl SystemSampler {
             let cmdline = fs::read_to_string(entry.path().join("cmdline")).unwrap_or_default();
             if SERVICE_MARKERS.iter().any(|marker| cmdline.contains(marker)) {
                 if let Ok(pid) = name.parse::<u32>() {
+                    self.scan_failed_at = None;
                     return Some(pid);
                 }
             }
         }
+        self.scan_failed_at = Some(Instant::now());
         None
     }
 }
